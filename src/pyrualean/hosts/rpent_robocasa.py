@@ -396,6 +396,7 @@ def run_episode(
             "cuda_device": cell.cuda_device,
             "split": cell.suite,
             "boot_options": options,
+            **({"ablation": RobocasaRobot.ABLATION} if RobocasaRobot.ABLATION else {}),
         },
         "created_at": created_at,
         "notes": [],

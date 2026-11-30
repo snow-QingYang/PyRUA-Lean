@@ -26,11 +26,9 @@ from pyrualean.hosts import rpent_robocasa as host
 from pyrualean.play import build_prompt
 from pyrualean.prompt import _public_members
 from pyrualean.robocasa import (
-    BackProjection,
     BaseMove,
     Grasp,
     Gripper,
-    HeightQuery,
     Move,
     Navigation,
     Pitch,
@@ -750,20 +748,6 @@ def test_moves_over_0_30_m_and_bad_arguments_are_refused_before_dispatch(rc, rc_
         rc.rldx_arm(base_clip=-0.1)
     with pytest.raises(ValueError, match="settle_eps"):
         rc.rldx_skill(settle_eps=0.0)
-    with pytest.raises(ValueError):
-        rc.back_project_batch([[1, 2, 3]])
-    with pytest.raises(ValueError):
-        rc.back_project_batch([[1, 2]] * 51)
-    with pytest.raises(ValueError):
-        rc.back_project_batch([[1, 2]], camera="rear")
-    with pytest.raises(ValueError):
-        rc.back_project_batch([[1, 2]], resolution="high")
-    with pytest.raises(ValueError):
-        rc.query_world_map(0.9, 0.8)
-    with pytest.raises(ValueError):
-        rc.query_world_map(camera="rear")
-    with pytest.raises(ValueError):
-        rc.query_world_map(x_range=[1.0])
     # only the first reach check read the state; nothing was dispatched
     assert [c[0] for c in rc_backend.calls[before:]] == ["view_env_state"]
 
@@ -904,7 +888,7 @@ def test_the_vla_solves_the_task_and_success_ends_the_episode(rc, rc_backend):
         rc.move_to([1.0, -0.9, 0.9])
     assert info.value.reason == "terminated"
     assert rc.state().success  # read-only calls still work
-    assert rc.back_project_batch([[203, 60]]).valid_count == 1
+    assert rc.image("agentview").shape == (256, 256, 3)
     record = rc._ledger.records[1]
     assert record.tool == "rldx_skill" and record.env_steps == 208
     assert record.summary["status"] == "success" and record.summary["chunks"] == 26
@@ -964,68 +948,20 @@ def test_cancellation_surfaces_as_episode_finished(rc, rc_backend):
 # -- perception ------------------------------------------------------------------
 
 
-def test_back_project_batch_returns_typed_points_and_a_median(rc, rc_backend):
-    pixels = [[203, 60], [204, 65], [203, 70], [202, 76], [205, 68]]
-    result = rc.back_project_batch(pixels)
-    assert isinstance(result, BackProjection) and len(result.points) == 5
-    assert result.valid_count == 5 and result.total_count == 5 and result.step == 0
-    assert result.median_xyz == pytest.approx(rc_backend.HANDLE, abs=0.02)
-    assert all(p.valid for p in result.points) and len(result.xyz) == 5
-    assert result.points[0].pixel == (203, 60) and result.camera == "agentview"
-    assert rc_backend.calls[-1][1] == {
-        "pixels": pixels,
-        "step": -1,
-        "camera": "agentview",
-        "resolution": "low",
-    }
-    mixed = rc.back_project_batch([[300, 5], [2, 2], [130, 160]], camera="agentview", step=0)
-    assert mixed.valid_count == 1 and mixed.median_xyz == pytest.approx(rc_backend.CAN, abs=1e-4)
-    assert mixed.points[0].valid is False and "out of bounds" in mixed.points[0].error
-    assert mixed.points[1].world_xyz is None and "invalid" in mixed.points[1].error
-    single = rc.back_project_batch((130, 160), camera="wrist")
-    assert single.points[0].pixel == (130, 160) and single.camera == "wrist"
-    assert rc._ledger.records[-1].summary["median_xyz"] == pytest.approx(single.median_xyz)
-    with pytest.raises(ToolError, match="not available"):
-        rc.back_project_batch([[1, 1]], step=7)
-
-
-def test_query_world_map_finds_height_bands_on_the_latest_map(rc, rc_backend):
-    handles = rc.query_world_map(0.75, 0.80)
-    assert isinstance(handles, HeightQuery) and handles.clusters and handles.total_pixels > 0
-    biggest = handles.clusters[0]
-    assert biggest.center_xyz[2] == pytest.approx(rc_backend.HANDLE[2])
-    assert biggest.center_xyz[:2] == pytest.approx(rc_backend.HANDLE[:2], abs=0.05)
-    assert biggest.bbox_min[2] <= biggest.center_xyz[2] <= biggest.bbox_max[2]
-    assert 195 <= biggest.sample_pixel[0] <= 215 and biggest.pixel_count >= 10
-    assert rc_backend.calls[-1][1] == {
-        "z_min": 0.75,
-        "z_max": 0.8,
-        "x_range": None,
-        "y_range": None,
-        "camera": "agentview",
-        "resolution": "low",
-        "min_cluster_size": 10,
-    }
-    floor = rc.query_world_map(0.0, 0.12, camera="navview", x_range=[0.5, 2.5], y_range=[-1, 1])
-    assert floor.clusters and all(c.center_xyz[2] == 0.0 for c in floor.clusters)
-    assert rc_backend.calls[-1][1]["x_range"] == [0.5, 2.5]
-    assert rc._ledger.records[-1].summary["center_xyz"] == list(floor.clusters[0].center_xyz)
-    nothing = rc.query_world_map(5.0, 6.0)
-    assert nothing.clusters == () and nothing.total_pixels == 0
-
-
-def test_images_world_maps_depth_calibration_and_criteria_decode(rc):
+def test_images_and_criteria_decode_while_geometry_tools_are_removed(rc):
     pytest.importorskip("PIL")
     image = rc.image()
     assert image.shape == (256, 256, 3) and image.dtype == np.uint8
     assert rc.image("navview").shape == (256, 256, 3) and rc.image("wrist").shape == (256, 256, 3)
-    assert rc.floor_overlay().shape == (256, 256, 3)
-    world = rc.world_map("agentview")
-    assert world.shape == (256, 256, 3) and world.dtype == np.float32
-    assert float(np.median(world[100:200, 100:140, 2])) == pytest.approx(0.90)
-    assert rc.world_map("navview").shape == (256, 256, 3)
-    assert rc.depth("wrist").shape == (256, 256) and rc.depth().dtype == np.float32
-    assert rc.camera_meta("wrist")["camera_name"] == "wrist" and rc.camera_meta()["width"] == 256
+    for name in (
+        "world_map",
+        "depth",
+        "floor_overlay",
+        "camera_meta",
+        "back_project_batch",
+        "query_world_map",
+    ):
+        assert not hasattr(rc, name), name
     assert "_check_success" in rc.success_criteria()
     record = rc._ledger.records[-1]
     assert record.tool == "artifact" and record.kwargs == {
@@ -1037,44 +973,26 @@ def test_images_world_maps_depth_calibration_and_criteria_decode(rc):
     with pytest.raises(ValueError):
         rc.image("agentview", resolution="high")
     with pytest.raises(ValueError):
-        rc.world_map("agentview", resolution="high")
-    with pytest.raises(ValueError):
-        rc.depth("navview")
-    with pytest.raises(ValueError):
-        rc.camera_meta("navview")
-    with pytest.raises(ValueError):
         rc.show("rear")
-
-
-def test_world_maps_expire_after_25_steps(rc):
-    for _ in range(26):
-        rc.set_gripper(1.0, steps=1)
-    assert rc.state().step == 26
-    assert rc.world_map("agentview", step=2).shape == (256, 256, 3)
-    with pytest.raises(ToolError, match="older than 25"):
-        rc.world_map("agentview", step=1)
-    with pytest.raises(ToolError, match="pruned"):
-        rc.back_project_batch([[130, 160]], step=1)
-    assert rc.back_project_batch([[130, 160]]).valid_count == 1
 
 
 def test_ledger_records_every_call_with_env_steps(rc, rc_backend):
     rc.state()
     rc.move_to([1.30, -0.60, 1.10])
-    rc.back_project_batch([[203, 60]])
+    rc.image("agentview")
     rc.rldx_skill()
     records = rc._ledger.records
     assert [r.tool for r in records] == [
         "view_env_state",
         "move_to",
-        "back_project_batch",
+        "artifact",
         "rldx_skill",
     ]
     assert records[0].stateful is False and records[0].summary["task_progress"]["joint_p"] == 0.001
     assert records[0].summary["success"] is False and records[0].summary["vla_desync"] is True
     assert "_image_cam_bytes" not in json.dumps(records[0].to_dict())
     assert records[1].stateful and records[1].env_steps == 23
-    assert records[2].summary["valid_count"] == 1
+    assert records[2].ok is True
     assert records[3].env_steps == 208 and records[3].summary["steps_applied"] == 208
     assert rc._ledger.env_steps() == rc_backend.frames == 23 + 208
 
@@ -1089,13 +1007,7 @@ def test_api_reference_lists_every_public_method_and_result_type():
     for name in (
         "state",
         "image",
-        "world_map",
-        "depth",
-        "floor_overlay",
-        "camera_meta",
         "success_criteria",
-        "back_project_batch",
-        "query_world_map",
         "rldx_skill",
         "rldx_arm",
         "move_to",
@@ -1127,9 +1039,7 @@ def test_api_reference_lists_every_public_method_and_result_type():
         "robo.rotate_pitch(\n    target_pitch: float = 0.6,\n    *,\n    gripper: float = 1.0,\n"
         "    n: int = 12,\n) -> Pitch"
     ) in text
-    assert (
-        ".base_yaw -> float" in text and ".eef_tilt -> float" in text and ".valid -> bool" in text
-    )
+    assert ".base_yaw -> float" in text and ".eef_tilt -> float" in text
 
 
 def test_adapter_and_prompt_wording():

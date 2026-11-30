@@ -8,18 +8,16 @@
   `[x, y, z, w]`.  Counters are at about z = 0.9 m; objects sit on counters,
   inside cabinets or in drawers.
 - `state().eef_pos` is the gripper position, `state().base_pos` /
-  `state().base_yaw` the base pose.  `back_project_batch` and
-  `query_world_map` return points in the same world frame, directly
-  comparable with `eef_pos`.
+  `state().base_yaw` the base pose.
 - The arm reaches about 0.8 m from the base.  If a target's x/y is farther
   than that from `base_pos`, the arm cannot get there: drive first
   (`navigate_to`), then manipulate.
 - Every base motion - `navigate_to`, `move_base` - moves the arm and all
-  three cameras with it.  Re-localise from a fresh world map afterwards (the
-  arm servo recalibrates itself on its next call); never reuse pixels or
-  world points taken before the base moved.
-- Never hard-code world coordinates: layouts, fixtures and object placements
-  change with the seed.  Localise everything from the latest world maps.
+  three cameras with it.  Re-observe from fresh camera images afterwards;
+  never reuse positions assumed before the base moved.
+- Never hard-code fixed coordinates: layouts, fixtures and object placements
+  change with the seed.  Identify targets from the current RGB images and
+  robot proprioception.
 - The task instruction (`robo.task`) is authoritative.  Success is the
   environment's own predicate (`state().success`, `robo.done`);
   `state().task_progress` shows the live values that predicate computes and
@@ -53,9 +51,8 @@
 - There is no path planning.  `Navigation.stuck` (ran out of steps having
   moved < 0.12 m) means the base rammed a fixture: back off with
   `move_base(forward=-0.3, steps=10)`, then approach from a clearer
-  direction.  Check the way ahead first: `floor_overlay()` paints walkable
-  floor green and `query_world_map(0.0, 0.12, camera="navview")` lists floor
-  clusters.
+  direction.  Check `image("navview")` or the attached navview image first to
+  make sure the floor ahead is clear.
 - `move_base(forward, lateral, turn, steps)` sends raw velocities in the
   robot's own frame (+forward ahead, +lateral to the right, +turn
   counter-clockwise, clipped to [-1, 1]).  For fine adjustments only: keep
@@ -78,8 +75,8 @@
   gripper into an opening whose front points along world +/-y; read
   `state().eef_tilt` before and after, since the primitive reports no angle.
 - `scripted_grasp(xyz)` opens, hovers `approach_z` above the point, descends,
-  closes and lifts: a coarse fallback for simple, well-localised objects.
-  `Grasp.stage` names the stage that stalled.
+  closes and lifts: a coarse fallback for simple targets.  `Grasp.stage`
+  names the stage that stalled.
 - One action, then observe: the tool-calling agent checks the state after
   every command; in a program that is a loop inside one cell.  Do guarded
   approaches as a loop of small `move_delta` / `move_to` steps (5-10 mm in z
@@ -90,26 +87,19 @@
   became uncertain, the object moved unexpectedly).
 
 ## Perception
-- Three 256x256 cameras, all on the robot.  `agentview` (shoulder) is the
-  semantic authority: what the objects and fixtures are and where they lie;
-  its pixels back-project directly.  `wrist` (on the gripper) refines the
-  geometry of the SAME candidate once the gripper is within about 20 cm; do
-  not let it switch to a look-alike.  `navview` (forward-down, base mounted)
-  shows the floor ahead: where the base can drive.
-- Images are top-down (row 0 at the top) and pixel-aligned with the world
-  maps of the same step and camera.  `back_project_batch(pixels)` returns
-  each pixel's world point plus the median of the valid ones; sample 3-8
-  pixels firmly on the object's top surface and use `median_xyz`; pixels on
-  thin rims, edges, shadows or the gap to a counter hit the background.
-  `query_world_map(z_min, z_max, ...)` finds clusters inside a height band
-  (0.85-0.95 for objects on a counter) on the latest map; `world_map(camera)`
-  is the whole array for your own reasoning.
-- A visible surface point is not an object centre: take the median of
-  several interior pixels; choose the grasp height from the object's surface
-  and its size.  Flat things at counter height look alike in depth: identify
-  the destination in the RGB image by the noun in the task.
-- World maps of steps older than 25 are deleted; localise from the latest
-  step, and re-localise after any base motion or contact.
+- Three 256x256 RGB cameras, all on the robot.  `agentview` (shoulder) is
+  the semantic authority: what the objects and fixtures are and their layout.
+  `wrist` (on the gripper) inspects the SAME candidate at close range once
+  the gripper is within about 20 cm; do not let it switch to a look-alike.
+  `navview` (forward-down, base mounted) shows the floor ahead: where the
+  base can drive.
+- Depth maps, world coordinate maps, floor overlays, camera intrinsics and
+  3D geometry query helpers are unavailable in this run.  Use RGB
+  observations together with `state().eef_pos`, `state().base_pos` and
+  `state().base_yaw` to steer motions, and re-observe after any base
+  motion or contact.
+- Identify the object and destination directly in the RGB images by the nouns
+  in the task before acting.
 
 ## Observable gates (what "done with this phase" means)
 - Only `state().success` (`robo.done`) proves task success; stop acting as
@@ -119,8 +109,7 @@
   the requested direction shows the action worked, an unchanged one shows it
   did not.
 - Grasp: `grasp_contact` / `held_apart` and the object moving with the
-  gripper (compare the wrist image and world samples before and after a
-  small lift).
+  gripper (compare the wrist image before and after a small lift).
 - Transport: the hold stays stable through the lift, the drive and the
   waypoints.
 - Placement: the object rests on the destination before `release`, then
@@ -141,7 +130,7 @@
 - Near success, repair only the remaining blocker; do not restart the task
   or disturb what is already correct.
 - Work in phases with in-code checks (`Move.reached`, `Navigation.reached`,
-  `gripper_opening`, world samples before and after, `task_progress`,
+  `gripper_opening`, image checks before and after, `task_progress`,
   `robo.done`), and look at an image only when a decision depends on it.
 - There is no reset: the episode is one shot.  Recover in place:
-  re-observe, re-localise, drive or grasp again.
+  re-observe, re-position, drive or grasp again.

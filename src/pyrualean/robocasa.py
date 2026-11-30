@@ -21,13 +21,10 @@ is generated from them (see :mod:`pyrualean.prompt`), so keep them accurate.
 
 from __future__ import annotations
 
-import io
-import json
 import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from numbers import Real
 from typing import Any, ClassVar
 
 from ._backend import ToolError
@@ -40,12 +37,8 @@ MAX_MOVE_M = 0.30
 #: Env steps executed per RLDX-1 action chunk (``n_action_steps``; the
 #: evaluation protocol may pin it through ``RLDX_ACTION_STEPS_PER_CHUNK``).
 VLA_CHUNK_STEPS = 8
-#: Pixels one ``back_project_batch`` call accepts.
-MAX_PIXELS = 50
-#: Side of every recorded camera image and world map, in pixels.
+#: Side of every recorded camera image, in pixels.
 IMAGE_SIZE = 256
-#: Recorded steps whose heavy world / depth maps RPent keeps on disk.
-WORLD_MAP_WINDOW = 25
 
 
 # ---------------------------------------------------------------------------
@@ -62,8 +55,7 @@ class State:
     task: the task instruction given by the benchmark (authoritative; the VLA
         acts on exactly this text).
     eef_pos: gripper (end-effector) position [x, y, z] in the world frame,
-        metres.  This is what ``move_to`` servos and what ``back_project_batch``
-        coordinates are directly comparable to.
+        metres.  This is what ``move_to`` servos.
     eef_quat: gripper orientation as a unit quaternion [x, y, z, w].
     gripper_qpos: the two finger joint positions (q0 >= 0, q1 <= 0).
     gripper_opening: finger separation proxy |q0| + |q1|: about 0.04 at the
@@ -283,81 +275,6 @@ class Skill:
     terminated: bool
 
 
-@dataclass(frozen=True)
-class Point:
-    """One pixel of ``back_project_batch``: its world coordinate or why it has none.
-
-    world_xyz: [x, y, z] of the surface seen at ``pixel`` (metres), None when
-        the pixel is out of bounds or has no valid depth (``error`` says
-        which).
-    """
-
-    pixel: tuple[int, int]
-    world_xyz: tuple[float, float, float] | None
-    error: str | None
-
-    @property
-    def valid(self) -> bool:
-        """True when ``world_xyz`` is available."""
-        return self.world_xyz is not None
-
-
-@dataclass(frozen=True)
-class BackProjection:
-    """Outcome of ``back_project_batch``: one ``Point`` per requested pixel, in order.
-
-    median_xyz: per-axis median of the valid points (None when none are
-        valid): the robust object coordinate when the pixels lie on one
-        object's top surface.  valid_count / total_count: how many pixels
-        had a world coordinate.  step / camera: the world map that was read.
-    """
-
-    points: tuple[Point, ...]
-    median_xyz: tuple[float, float, float] | None
-    valid_count: int
-    total_count: int
-    camera: str
-    resolution: str
-    step: int
-
-    @property
-    def xyz(self) -> tuple[tuple[float, float, float], ...]:
-        """The valid world coordinates only, in request order."""
-        return tuple(p.world_xyz for p in self.points if p.world_xyz is not None)
-
-
-@dataclass(frozen=True)
-class Cluster:
-    """One cluster of ``query_world_map``: pixels of one grid cell inside the height band.
-
-    center_xyz: median world point of the cluster; bbox_min / bbox_max: its
-        world extent; pixel_count: matched pixels; sample_pixel: one
-        ``(row, col)`` inside it (look there in the image to see what it is).
-    """
-
-    center_xyz: tuple[float, float, float]
-    bbox_min: tuple[float, float, float]
-    bbox_max: tuple[float, float, float]
-    pixel_count: int
-    sample_pixel: tuple[int, int]
-
-
-@dataclass(frozen=True)
-class HeightQuery:
-    """Outcome of ``query_world_map``: clusters of pixels inside a world-z band.
-
-    clusters: largest first (at most 20); total_pixels: pixels that matched
-        the band and the optional x/y ranges before clustering.  Clustering
-        is a coarse image grid, not connected components: one object can
-        span two clusters and two touching objects can share one.
-    """
-
-    clusters: tuple[Cluster, ...]
-    total_pixels: int
-    camera: str
-    resolution: str
-
-
 STATEFUL_TOOLS = frozenset(
     {
         "move_to",
@@ -418,17 +335,15 @@ def _gripper_command(value: Any) -> float:
     return g
 
 
-def _pixels(pixels: Sequence[Sequence[int]]) -> list[list[int]]:
-    if len(pixels) == 2 and all(isinstance(v, Real) for v in pixels):
-        pixels = [pixels]  # a single [row, col] pair
-    if not 1 <= len(pixels) <= MAX_PIXELS:
-        raise ValueError(f"pixels must contain between 1 and {MAX_PIXELS} [row, col] pairs")
-    out = []
-    for pixel in pixels:
-        if len(pixel) != 2:
-            raise ValueError(f"every pixel must be a [row, col] pair, got {pixel!r}")
-        out.append([int(pixel[0]), int(pixel[1])])
-    return out
+def _is_geometry_artifact(name: str) -> bool:
+    base = name.rsplit("/", 1)[-1]
+    return (
+        base == "navview_floor.png"
+        or base.endswith(("_world.npz", "_depth.npz", "_metadata.json"))
+        or "_world." in base
+        or "_depth." in base
+        or "_metadata." in base
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -444,11 +359,12 @@ class RobocasaRobot(RobotBase):
     z is up; metres and radians; quaternions are ``[x, y, z, w]``.
     ``state().eef_pos`` is the gripper position in this frame,
     ``state().base_pos`` the base position and ``state().base_yaw`` its
-    heading.  Counters are at about z = 0.9 m; read every height from the
-    world maps, never assume one.  The arm reaches about 0.8 m from the
-    base: a target farther away in x/y needs ``navigate_to`` first.  Every
+    heading.  Counters are at about z = 0.9 m; never assume target heights or
+    object coordinates without verifying from current RGB images and robot
+    state.  The arm reaches about 0.8 m from the base: a target farther away
+    in x/y needs ``navigate_to`` first.  Every
     base motion (``navigate_to``, ``move_base``, a VLA run) moves the arm and
-    all three cameras with it, so re-localise before the next arm target.
+    all three cameras with it, so re-observe before the next arm target.
 
     Gripper commands: ``robo.CLOSE`` (+1) closes and keeps squeezing,
     ``robo.OPEN`` (-1) opens, ``robo.HOLD`` (``"hold"``) servos the fingers to
@@ -456,11 +372,11 @@ class RobocasaRobot(RobotBase):
     every motion call and the carry-safe choice: a sustained +1 squeezes a
     small object out of the fingers, and carrying with -1 drops it.
 
-    Perception is camera based: three 256x256 cameras ride on the robot,
+    Perception is RGB camera based: three 256x256 cameras ride on the robot,
     ``agentview`` (shoulder view: what is where), ``wrist`` (on the gripper:
-    close-range geometry) and ``navview`` (forward-down floor view: where
-    to drive), each with a per-pixel world map.  Object poses are never
-    given.
+    close-range inspection) and ``navview`` (forward-down floor view: where
+    to drive).  Depth maps, world maps, floor overlays, camera metadata and
+    3D query tools are unavailable in this run.  Object poses are never given.
 
     The frozen RLDX-1 VLA (``rldx_skill``, ``rldx_arm``) always receives the
     benchmark's own task instruction (``robo.task``); there is no prompt to
@@ -474,6 +390,8 @@ class RobocasaRobot(RobotBase):
     CLOSE: float = 1.0
     HOLD: str = "hold"
     MAX_MOVE_M: float = MAX_MOVE_M
+    ABLATION: ClassVar[str | None] = "no_geometry_tools"
+    ABSENT_MEMBERS: ClassVar[frozenset[str]] = frozenset({"world_map"})
 
     #: Rendered as the result-type section of the API reference (not a constant).
     RESULT_TYPES: ClassVar[tuple[type, ...]] = (
@@ -485,10 +403,6 @@ class RobocasaRobot(RobotBase):
         Navigation,
         BaseMove,
         Skill,
-        BackProjection,
-        Point,
-        HeightQuery,
-        Cluster,
     )
     NAME: ClassVar[str] = "robocasa"
     CAMERAS: ClassVar[tuple[str, ...]] = ("agentview", "navview", "wrist")
@@ -498,20 +412,6 @@ class RobocasaRobot(RobotBase):
         ("agentview", "low"): "agentview.png",
         ("navview", "low"): "navview.png",
         ("wrist", "low"): "wrist.png",
-    }
-    WORLD_MAP_ARTIFACTS: ClassVar[dict[tuple[str, str], str]] = {
-        ("agentview", "low"): "agentview_world.npz",
-        ("navview", "low"): "navview_world.npz",
-        ("wrist", "low"): "wrist_world.npz",
-    }
-    #: Only agentview and wrist have depth maps and calibration; navview has neither.
-    DEPTH_ARTIFACTS: ClassVar[dict[str, str]] = {
-        "agentview": "agentview_depth.npz",
-        "wrist": "wrist_depth.npz",
-    }
-    CAMERA_META_ARTIFACTS: ClassVar[dict[str, str]] = {
-        "agentview": "agentview_metadata.json",
-        "wrist": "wrist_metadata.json",
     }
     # RPent embeds all three views after every state-changing tool; keep parity.
     ON_MOTION_IMAGES: ClassVar[tuple[str, ...]] = ("agentview.png", "navview.png", "wrist.png")
@@ -608,85 +508,22 @@ class RobocasaRobot(RobotBase):
 
         Args:
             camera: ``"agentview"`` (shoulder camera: identify objects,
-                fixtures and the layout; its pixels back-project directly),
-                ``"wrist"`` (on the gripper: close-range geometry, best within
-                20 cm of a target) or ``"navview"`` (forward-down view of the
-                floor ahead of the base: where driving is possible).  All
-                three move with the robot.
+                fixtures and the layout), ``"wrist"`` (on the gripper:
+                close-range inspection within 20 cm of a target) or
+                ``"navview"`` (forward-down view of the floor ahead of the
+                base: where driving is possible).  All three move with the
+                robot.
             resolution: there is one resolution, ``"low"`` (256x256).  Pixel
                 coordinates are (row, col) with row 0 at the top and col 0 at
-                the left; pass the same camera and step to
-                ``back_project_batch``.
+                the left.
             step: recorded step, ``-1`` = latest.
         """
         return super().image(camera, resolution=resolution, step=step)
 
-    def world_map(
-        self, camera: str = "agentview", *, resolution: str = "low", step: int = -1
-    ) -> Any:
-        """Load the per-pixel world coordinates of a recorded image.
-
-        Returns a ``numpy`` float32 array (256, 256, 3): ``world_map[row, col]``
-        is the [x, y, z] of the surface seen at that pixel (zeros where the
-        camera saw no depth).  This is what ``back_project_batch`` and
-        ``query_world_map`` read; load it to reason about many pixels at once
-        (e.g. ``np.median(world_map[r0:r1, c0:c1, 2])`` is a surface height).
-        Maps older than 25 recorded steps are deleted; a missing map raises
-        ``ToolError``.
-        """
-        if (camera, resolution) not in self.WORLD_MAP_ARTIFACTS:
-            raise ValueError(
-                f"camera must be one of {self.CAMERAS} and resolution 'low'; "
-                f"got {(camera, resolution)!r}"
-            )
-        try:
-            return super().world_map(camera, resolution=resolution, step=step)
-        except FileNotFoundError as exc:
-            raise ToolError(
-                "world_map",
-                f"no {camera} world map recorded for step {step} (maps older than "
-                f"{WORLD_MAP_WINDOW} steps are deleted)",
-            ) from exc
-
-    def depth(self, camera: str = "agentview", *, step: int = -1) -> Any:
-        """Load the metric depth of a recorded ``agentview`` or ``wrist`` image.
-
-        Returns a ``numpy`` float32 array (256, 256) in metres.  ``navview``
-        has no depth map (use its world map).
-        """
-        if camera not in self.DEPTH_ARTIFACTS:
-            raise ValueError(f"depth is recorded for {sorted(self.DEPTH_ARTIFACTS)} only")
-        import numpy as np
-
-        data = self.artifact(self.DEPTH_ARTIFACTS[camera], step=step)
-        with np.load(io.BytesIO(data)) as archive:
-            return np.asarray(archive["array"])
-
-    def floor_overlay(self, step: int = -1) -> Any:
-        """Load the navview image with the floor painted green: uint8 (256, 256, 3), RGB.
-
-        Floor = pixels whose world z lies between -0.2 and 0.12 m; green
-        area ahead of the base is where it can drive.
-        """
-        import numpy as np
-        from PIL import Image
-
-        with Image.open(io.BytesIO(self.artifact("navview_floor.png", step=step))) as img:
-            return np.asarray(img.convert("RGB"))
-
-    def camera_meta(self, camera: str = "agentview", *, step: int = -1) -> dict[str, Any]:
-        """Return the camera calibration of a recorded step as a dict (``agentview`` / ``wrist``).
-
-        Keys: ``intrinsic`` (3x3), ``extrinsic_cam2world`` (4x4), ``height``,
-        ``width``, ``depth_near`` / ``depth_far``.  Both cameras move with the
-        robot (the wrist camera with the gripper), so read the meta of the
-        same step as the image.
-        """
-        if camera not in self.CAMERA_META_ARTIFACTS:
-            raise ValueError(
-                f"calibration is recorded for {sorted(self.CAMERA_META_ARTIFACTS)} only"
-            )
-        return json.loads(self.artifact(self.CAMERA_META_ARTIFACTS[camera], step=step))
+    @property
+    def world_map(self) -> Any:
+        """Unavailable in this run (``no_geometry_tools`` ablation)."""
+        raise AttributeError("world_map is not available in this run (no_geometry_tools ablation)")
 
     def success_criteria(self) -> str:
         """Return the source code of this task's success predicate (``_check_success``).
@@ -711,137 +548,14 @@ class RobocasaRobot(RobotBase):
     def artifact(self, name: str, *, step: int = -1) -> bytes:
         """Return the raw bytes of a recorded artifact (advanced).
 
-        Names are ``agentview.png``, ``wrist.png``, ``navview.png``,
-        ``navview_floor.png``, ``<camera>_world.npz`` (all three cameras),
-        ``<camera>_depth.npz`` and ``<camera>_metadata.json`` (agentview and
-        wrist only).
+        Names are ``agentview.png``, ``wrist.png`` and ``navview.png``.
         """
+        if _is_geometry_artifact(name):
+            message = f"{name!r} is not available in this run (no_geometry_tools ablation)"
+            record = self._ledger.open("artifact", {"name": name, "step": step}, stateful=False)
+            record.error = f"ToolError: {message}"
+            raise ToolError("artifact", message)
         return super().artifact(name, step=step)
-
-    # -- perception -------------------------------------------------------
-
-    def back_project_batch(
-        self,
-        pixels: Sequence[Sequence[int]],
-        *,
-        step: int = -1,
-        camera: str = "agentview",
-        resolution: str = "low",
-    ) -> BackProjection:
-        """Return the world [x, y, z] under image pixels of a recorded view.
-
-        Args:
-            pixels: 1 to 50 ``[row, col]`` pairs read off ``image(camera,
-                step=step)`` (a single pair is accepted too).
-            step: recorded step whose world map to read, ``-1`` = latest.
-            camera: ``"agentview"``, ``"wrist"`` or ``"navview"``: the pixel
-                coordinate space, so use the view the pixels came from.
-            resolution: ``"low"`` (the only one recorded).
-        Returns:
-            BackProjection; ``median_xyz`` is the robust coordinate of what
-            the pixels cover.  Every point is a visible SURFACE point (the
-            top of an object, not its centre): sample 3-8 pixels firmly on
-            the object's top surface and use the median; pixels on thin rims,
-            edges, shadows or the gap to a counter hit the background.
-        Raises:
-            ToolError: no world map recorded for that step / camera.
-        """
-        if camera not in self.CAMERAS:
-            raise ValueError(f"camera must be one of {self.CAMERAS}")
-        if resolution != "low":
-            raise ValueError("resolution must be 'low' (the only recorded resolution)")
-        kwargs: dict[str, Any] = {
-            "pixels": _pixels(pixels),
-            "step": int(step),
-            "camera": camera,
-            "resolution": resolution,
-        }
-        payload = self._readonly("back_project_batch", kwargs)
-        points = tuple(
-            Point(
-                pixel=(int(r["pixel"][0]), int(r["pixel"][1])),
-                world_xyz=_tuple3(r.get("world_xyz")),
-                error=(str(r["error"]) if r.get("error") else None),
-            )
-            for r in payload.get("results") or ()
-        )
-        summary = payload.get("summary") or {}
-        return BackProjection(
-            points=points,
-            median_xyz=_tuple3(summary.get("median_xyz")),
-            valid_count=int(summary.get("valid_count", 0)),
-            total_count=int(summary.get("total_count", len(points))),
-            camera=str(payload.get("camera", camera)),
-            resolution=str(payload.get("resolution", resolution)),
-            step=int(payload.get("step", step)),
-        )
-
-    def query_world_map(
-        self,
-        z_min: float = 0.85,
-        z_max: float = 0.95,
-        *,
-        x_range: Sequence[float] | None = None,
-        y_range: Sequence[float] | None = None,
-        camera: str = "agentview",
-        resolution: str = "low",
-        min_cluster_size: int = 10,
-    ) -> HeightQuery:
-        """Find what lies inside a world-z band of the LATEST world map, as pixel clusters.
-
-        Args:
-            z_min / z_max: height band in metres.  0.85-0.95 finds objects on
-                a counter; ``camera="navview"`` with 0.0-0.12 finds walkable
-                floor.
-            x_range / y_range: optional ``[min, max]`` world limits.
-            camera: which camera's world map (``"agentview"``, ``"wrist"``,
-                ``"navview"``).
-            resolution: ``"low"`` (the only one recorded).
-            min_cluster_size: smallest cluster reported (pixels).
-        Returns:
-            HeightQuery; each ``Cluster.center_xyz`` is a candidate location,
-            ``sample_pixel`` a place to look in the image to identify it.
-            Always reads the latest recorded step.
-        """
-        if camera not in self.CAMERAS:
-            raise ValueError(f"camera must be one of {self.CAMERAS}")
-        if resolution != "low":
-            raise ValueError("resolution must be 'low' (the only recorded resolution)")
-        if not float(z_min) <= float(z_max):
-            raise ValueError("z_min must not exceed z_max")
-        if int(min_cluster_size) < 1:
-            raise ValueError("min_cluster_size must be at least 1")
-        kwargs: dict[str, Any] = {
-            "z_min": float(z_min),
-            "z_max": float(z_max),
-            "x_range": list(_floats(x_range, 2, "x_range")) if x_range is not None else None,
-            "y_range": list(_floats(y_range, 2, "y_range")) if y_range is not None else None,
-            "camera": camera,
-            "resolution": resolution,
-            "min_cluster_size": int(min_cluster_size),
-        }
-        payload = self._readonly("query_world_map", kwargs)
-        nan3 = (math.nan, math.nan, math.nan)
-        clusters = []
-        for c in payload.get("clusters") or ():
-            bbox = c.get("bbox_xyz") or {}
-            samples = c.get("sample_pixels") or [[0, 0]]
-            clusters.append(
-                Cluster(
-                    center_xyz=_tuple3(c.get("center_xyz")) or nan3,
-                    bbox_min=_tuple3(bbox.get("min")) or nan3,
-                    bbox_max=_tuple3(bbox.get("max")) or nan3,
-                    pixel_count=int(c.get("pixel_count", 0)),
-                    sample_pixel=(int(samples[0][0]), int(samples[0][1])),
-                )
-            )
-        summary = payload.get("summary") or {}
-        return HeightQuery(
-            clusters=tuple(clusters),
-            total_pixels=int(summary.get("total_pixels_matched", 0)),
-            camera=camera,
-            resolution=resolution,
-        )
 
     # -- the VLA ------------------------------------------------------------
 
@@ -1091,10 +805,9 @@ class RobocasaRobot(RobotBase):
         speed (about 2.3 mm per env step, so 300 steps cover roughly 0.7 m)
         with closed-loop steering until it is within ``tol``; the first call
         spends a few steps calibrating the heading.  There is no path
-        planning: choose a target with a clear line ahead (``floor_overlay``,
-        ``query_world_map`` on the navview) and expect ``stuck`` when a
-        fixture is in the way.  The arm is held in place and its world
-        position changes with the base.
+        planning: choose a target with a clear line ahead (inspect ``navview``)
+        and expect ``stuck`` when a fixture is in the way.  The arm is held in
+        place and its world position changes with the base.
 
         Args:
             xy: world target [x, y] in metres (a third value is ignored).
@@ -1105,8 +818,8 @@ class RobocasaRobot(RobotBase):
                 again.
             gripper: ``"hold"`` (default, carry-safe), +1 or -1 while driving.
         Returns:
-            Navigation; check ``reached`` / ``stuck`` and re-localise
-            everything afterwards.
+            Navigation; check ``reached`` / ``stuck`` and re-observe before
+            the next action.
         """
         vals = _floats(xy, 3, "xy") if len(xy) == 3 else _floats(xy, 2, "xy")
         target = (vals[0], vals[1])
@@ -1362,17 +1075,6 @@ class RobocasaRobot(RobotBase):
             out["success"] = payload.get("success")
             out["vla_desync"] = payload.get("vla_desync")
             out["task_progress"] = payload.get("task_progress")
-        elif tool == "back_project_batch":
-            summary = payload.get("summary") or {}
-            out["valid_count"] = summary.get("valid_count")
-            out["median_xyz"] = summary.get("median_xyz")
-        elif tool == "query_world_map":
-            summary = payload.get("summary") or {}
-            out["total_clusters"] = summary.get("total_clusters")
-            out["total_pixels_matched"] = summary.get("total_pixels_matched")
-            clusters = payload.get("clusters") or []
-            if clusters:
-                out["center_xyz"] = clusters[0].get("center_xyz")
         elif tool in self.STATEFUL_TOOLS and isinstance(self._last_state, State):
             out["success"] = self._last_state.success
         return out
@@ -1394,23 +1096,17 @@ ADAPTER = RobotAdapter(
 
 __all__ = [
     "ADAPTER",
-    "BackProjection",
     "BaseMove",
-    "Cluster",
     "Grasp",
     "Gripper",
-    "HeightQuery",
     "IMAGE_SIZE",
     "MAX_MOVE_M",
-    "MAX_PIXELS",
     "Move",
     "Navigation",
     "Pitch",
-    "Point",
     "RobocasaRobot",
     "STATEFUL_TOOLS",
     "Skill",
     "State",
     "VLA_CHUNK_STEPS",
-    "WORLD_MAP_WINDOW",
 ]
