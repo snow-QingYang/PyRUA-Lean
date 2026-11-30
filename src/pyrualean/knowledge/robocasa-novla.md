@@ -118,7 +118,7 @@
   every action; a joint fraction, a counter or a sub-predicate flag moving in
   the requested direction shows the action worked, an unchanged one shows it
   did not.
-- Grasp: `grasp_contact` / `held_apart` and the object moving with the
+- Grasp: `gripper_opening` staying clearly above 0 after closing and the object moving with the
   gripper (compare the wrist image and world samples before and after a
   small lift).
 - Transport: the hold stays stable through the lift, the drive and the

@@ -571,6 +571,11 @@ def play_episode(
             "python": sys.executable,
             "cuda_device": cell.cuda_device,
             "primitive_set": primitives,
+            **(
+                {"ablation": adapter.robot_cls.ABLATION}
+                if getattr(adapter.robot_cls, "ABLATION", None)
+                else {}
+            ),
         },
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "notes": [],
@@ -898,7 +903,9 @@ def build_parser(
 
     host = get_adapter(robot).host_module()
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
-    parser.add_argument("--robot", default="libero", help="libero | robocasa | robotwin | robodojo | robocoliseum")
+    parser.add_argument(
+        "--robot", default="libero", help="libero | robocasa | robotwin | robodojo | robocoliseum"
+    )
     parser.add_argument("--arm", choices=ARMS, required=True)
     host.add_cell_args(parser)
     host.add_boot_args(parser)

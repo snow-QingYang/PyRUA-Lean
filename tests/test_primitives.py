@@ -140,6 +140,10 @@ REWRITTEN = {
         "  step, and re-localise after any base motion or contact.",
         "- Only `state().success` (`robo.done`) proves task success; stop acting as",
         "  soon as it fires.  Primitive success is not task success.",
+        (
+            "- Grasp: `gripper_opening` staying clearly above 0 after closing"
+            " and the object moving with the"
+        ),
         "  target, out of reach (drive closer), missed or lost grasp, stuck base (back",
         "  off, new approach direction), premature release, unstable placement.",
         "  Change one meaningful variable and verify; do not repeat the same",

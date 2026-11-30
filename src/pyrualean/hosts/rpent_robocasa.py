@@ -171,6 +171,14 @@ def memory_root(out_dir: Path, memory_dir: str | None = None) -> Path:
     return root
 
 
+def disable_rldx_contact_gt(toolkit: Any) -> None:
+    """Neutralize live simulator object-contact queries on RPent's RLDX skill."""
+    primitives = getattr(toolkit, "_primitives", None) or getattr(toolkit, "primitives", None)
+    rldx = getattr(primitives, "_rldx", None)
+    if rldx is not None and hasattr(rldx, "_grasp_contact"):
+        rldx._grasp_contact = lambda: (False, None)
+
+
 def boot(
     cell: Cell,
     out_dir: Path,
@@ -266,6 +274,7 @@ def boot(
             with contextlib.suppress(Exception):
                 daemon.stop()
         raise
+    disable_rldx_contact_gt(toolkit)
     return toolkit, daemons
 
 
@@ -396,6 +405,7 @@ def run_episode(
             "cuda_device": cell.cuda_device,
             "split": cell.suite,
             "boot_options": options,
+            **({"ablation": RobocasaRobot.ABLATION} if RobocasaRobot.ABLATION else {}),
         },
         "created_at": created_at,
         "notes": [],

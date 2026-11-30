@@ -250,15 +250,9 @@ class Skill:
     chunks_used / steps_applied: action chunks and env steps executed.
     max_chunks: the chunk cap that applied (the evaluation protocol may pin
         it through the environment, overriding the argument).
-    grasped: holding something at the end of the call (carry-ready).
-    grasp_detected: held something at some chunk (it may have been placed
-        or dropped since).
-    grasp_contact: both fingerpads touch the same task object right now (the
-        benchmark's own grasp check; works for any grasp direction).
-    held_apart: the VLA commanded a close and the fingers stopped apart, i.e.
-        something is between them (also a fixture handle, which
-        ``grasp_contact`` cannot see).  grasp_obj: the contacted object's
-        name, or None.
+    held_apart: command + finger-width heuristic only (the VLA commanded a
+        close and the fingers stopped apart); this does not identify an object
+        or prove a grasp succeeded.
     gripper_q0: first finger joint at the end; peak_lift_m: highest rise of
         the gripper above its lowest point during the run; base_drift_m: how
         far the base moved; base_clip: the base-motion cap that applied.
@@ -270,11 +264,7 @@ class Skill:
     chunks_used: int
     steps_applied: int
     max_chunks: int
-    grasped: bool
-    grasp_detected: bool
-    grasp_contact: bool
     held_apart: bool
-    grasp_obj: str | None
     gripper_q0: float
     peak_lift_m: float
     base_drift_m: float
@@ -491,6 +481,7 @@ class RobocasaRobot(RobotBase):
         Cluster,
     )
     NAME: ClassVar[str] = "robocasa"
+    ABLATION: ClassVar[str | None] = "no_contact_gt"
     CAMERAS: ClassVar[tuple[str, ...]] = ("agentview", "navview", "wrist")
     #: RPent records one 256x256 resolution ("low") per camera; the optional
     #: hi-res agentview needs RPent's ``--hi-res`` and is not booted here.
@@ -566,9 +557,7 @@ class RobocasaRobot(RobotBase):
         "status",
         "chunks",
         "steps_applied",
-        "grasped",
-        "grasp_detected",
-        "grasp_obj",
+        "held_apart",
         "peak_lift",
         "base_drift",
         "prompt_overridden",
@@ -880,9 +869,9 @@ class RobocasaRobot(RobotBase):
                 it: the VLA is expected to run until success or the cap).
             settle_eps: motion threshold of that test, metres.
         Returns:
-            Skill; check ``status``, the grasp signals and ``robo.done``.
-            ``cap`` means the VLA was still acting: call again (its frame
-            history continues) rather than staging by hand.
+            Skill; check ``status``, ``held_apart``, ``peak_lift_m`` and
+            ``robo.done``.  ``cap`` means the VLA was still acting: call again
+            (its frame history continues) rather than staging by hand.
         """
         kwargs = self._skill_kwargs(
             base_clip, max_chunks, force_reset, n_action_steps, settle_patience, settle_eps
@@ -1243,11 +1232,7 @@ class RobocasaRobot(RobotBase):
             chunks_used=int(p.get("chunks", 0)),
             steps_applied=int(p.get("steps_applied", 0)),
             max_chunks=int(p.get("effective_max_chunks", kwargs["max_chunks"])),
-            grasped=bool(p.get("grasped")),
-            grasp_detected=bool(p.get("grasp_detected")),
-            grasp_contact=bool(p.get("grasp_contact")),
             held_apart=bool(p.get("held_apart")),
-            grasp_obj=(str(p["grasp_obj"]) if p.get("grasp_obj") else None),
             gripper_q0=float(p.get("gripper_qpos", state.gripper_qpos[0])),
             peak_lift_m=float(p.get("peak_lift", 0.0)),
             base_drift_m=float(p.get("base_drift", 0.0)),

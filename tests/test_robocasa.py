@@ -883,7 +883,7 @@ def test_the_vla_solves_the_task_and_success_ends_the_episode(rc, rc_backend):
     assert skill.status == "success" and skill.chunks_used == 26 and skill.steps_applied == 208
     assert skill.max_chunks == 40  # the protocol's cap, not the argument
     assert skill.instruction == rc_backend.TASK and skill.terminated
-    assert skill.held_apart and skill.grasp_detected and not skill.grasped
+    assert skill.held_apart
     assert skill.base_clip is None and skill.base_drift_m == 0.003 and skill.peak_lift_m == 0.05
     name, kwargs = rc_backend.calls[-1]
     assert name == "rldx_skill"

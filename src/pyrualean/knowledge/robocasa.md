@@ -40,7 +40,7 @@
   half open), about 0.08 fully open and about 0 when closed on nothing; a
   closed gripper whose opening stays clearly above 0 has something between
   the fingers.  The finger position alone is not proof of a hold: verify a
-  grasp from the VLA's grasp signals, the wrist image and the object moving
+  grasp from `held_apart`, `peak_lift_m`, the wrist image and the object moving
   with the gripper.
 
 ## Navigation
@@ -108,16 +108,15 @@
   scratch.
 - `Skill.status == "cap"` means the VLA was still acting: call it again with
   the same arguments (its history continues).  Re-stage by hand only after
-  2-3 consecutive calls show neither contact (`grasp_contact`, `held_apart`)
-  nor a change in `task_progress`.  Several calls can run from one cell:
-  loop, check `robo.done`, `task_progress` and the grasp signals after each,
-  and end the cell to look at the images only when those do not tell you why
-  a call was unproductive.
-- Judge a grasp from the result: `grasp_contact` (fingerpads on a task
-  object) is the gold standard, `held_apart` covers fixture handles the
-  contact check cannot see, `grasped` says whether it still holds at the
-  end, `peak_lift_m` whether it lifted.  A completed run is not a solved
-  task: `status == "success"` / `robo.done` is.
+  2-3 consecutive calls show neither `held_apart` nor a change in
+  `task_progress`.  Several calls can run from one cell:
+  loop, check `robo.done`, `task_progress`, `held_apart` and `peak_lift_m`
+  after each, and end the cell to look at the images only when those do not
+  tell you why a call was unproductive.
+- Judge motion after a VLA run from `held_apart` (commanded close with
+  fingers wedged apart; finger-width heuristic only, not object-contact
+  proof), `gripper_q0`, `peak_lift_m`, `task_progress` and the wrist image.
+  A completed run is not a solved task: `status == "success"` / `robo.done` is.
 - Division of labour: the VLA grasps, re-grasps, pulls and pushes fixtures,
   presses controls and does other contact-rich motion; the program scripts
   the rest after a verified state - free-space carrying with `gripper`
@@ -155,7 +154,8 @@
   every action; a joint fraction, a counter or a sub-predicate flag moving in
   the requested direction shows the action worked, an unchanged one shows it
   did not.
-- Grasp: `grasp_contact` / `held_apart` and the object moving with the
+- Grasp: `gripper_opening` staying clearly above 0 after closing (or `held_apart`
+  from the VLA) and the object moving with the
   gripper (compare the wrist image and world samples before and after a
   small lift).
 - Transport: the hold stays stable through the lift, the drive and the
