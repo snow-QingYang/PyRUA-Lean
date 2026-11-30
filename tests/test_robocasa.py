@@ -616,9 +616,9 @@ def test_state_reads_the_envelope(rc, rc_backend):
     assert state.gripper_qpos == (0.0206, -0.0205)
     assert state.gripper_opening == pytest.approx(0.0411)
     assert state.base_pos == (1.432, -0.916, 0.7) and state.base_yaw == pytest.approx(math.pi / 2)
-    assert state.task_progress == {"success": False, "joint_p": 0.001}
-    assert state.vla_desync is True and state.success is False
-    assert not state.terminated and not state.truncated and not rc.done
+    assert state.vla_desync is True
+    assert not hasattr(state, "success") and not hasattr(state, "task_progress")
+    assert not state.truncated and not hasattr(rc, "done")
 
 
 def test_state_properties_on_the_recorded_smoke_pose():
@@ -632,10 +632,7 @@ def test_state_properties_on_the_recorded_smoke_pose():
         gripper_opening=0.0411,
         base_pos=(1.432, -0.916, 0.7),
         base_quat=(0.0, 0.0, 0.7071068, 0.7071067),
-        success=False,
-        task_progress={},
         vla_desync=True,
-        terminated=False,
         truncated=False,
     )
     ax, ay, az = state.eef_approach
@@ -665,9 +662,8 @@ def test_live_envelopes_may_carry_numpy_arrays(rc_backend):
 
 def test_summary_dict_is_compact_and_json_friendly(rc):
     summary = rc._summary_dict()
-    assert summary["step"] == 0 and summary["success"] is False
+    assert summary["step"] == 0 and "success" not in summary and "task_progress" not in summary
     assert summary["base_xy"] == [1.432, -0.916] and summary["base_yaw"] == pytest.approx(1.571)
-    assert summary["task_progress"] == {"success": False, "joint_p": 0.001}
     assert set(summary) >= {"eef_pos", "eef_tilt", "gripper_opening", "vla_desync"}
     json.dumps(summary)
 
@@ -680,7 +676,7 @@ def test_move_to_passes_rpent_argument_names_and_returns_a_typed_result(rc, rc_b
     assert isinstance(result, Move)
     assert result.reached and result.final_dist_m == 0.0 and result.steps_used == 14
     assert result.final_eef_pos == (1.3, -0.6, 1.1) and result.max_steps == 200
-    assert result.gripper_q0 == 0.0206 and result.terminated is False
+    assert result.gripper_q0 == 0.0206 and not hasattr(result, "terminated")
     name, kwargs = rc_backend.calls[-1]
     assert name == "move_to"
     assert kwargs == {
@@ -692,7 +688,7 @@ def test_move_to_passes_rpent_argument_names_and_returns_a_typed_result(rc, rc_b
     }
     record = rc._ledger.records[-1]
     assert record.stateful and record.env_steps == 9 + 14  # jacobian calibration + servo steps
-    assert record.summary["ok"] is True and record.summary["success"] is False
+    assert record.summary["ok"] is True and "success" not in record.summary
     rc.move_to([1.30, -0.60, 1.00], gripper=RobocasaRobot.OPEN, step_clip=0.012, tol=0.01)
     kwargs = rc_backend.calls[-1][1]
     assert kwargs["gripper"] == -1.0 and kwargs["step_clip"] == 0.012 and kwargs["tol"] == 0.01
@@ -877,12 +873,12 @@ def test_move_base_reports_the_measured_displacement(rc, rc_backend):
 # -- the VLA and the episode end --------------------------------------------------
 
 
-def test_the_vla_solves_the_task_and_success_ends_the_episode(rc, rc_backend):
+def test_the_vla_runs_without_exposing_live_success_or_ending_the_episode(rc, rc_backend):
     skill = rc.rldx_skill()
     assert isinstance(skill, Skill)
-    assert skill.status == "success" and skill.chunks_used == 26 and skill.steps_applied == 208
+    assert skill.status == "cap" and skill.chunks_used == 26 and skill.steps_applied == 208
     assert skill.max_chunks == 40  # the protocol's cap, not the argument
-    assert skill.instruction == rc_backend.TASK and skill.terminated
+    assert skill.instruction == rc_backend.TASK and not hasattr(skill, "terminated")
     assert skill.held_apart and skill.grasp_detected and not skill.grasped
     assert skill.base_clip is None and skill.base_drift_m == 0.003 and skill.peak_lift_m == 0.05
     name, kwargs = rc_backend.calls[-1]
@@ -896,26 +892,24 @@ def test_the_vla_solves_the_task_and_success_ends_the_episode(rc, rc_backend):
         "settle_patience": 999,
         "settle_eps": 0.012,
     }
-    assert rc.done and rc_backend.solved()
+    assert rc_backend.solved() and not hasattr(rc, "done")
     state = rc.state()
-    assert state.success and state.terminated and not state.vla_desync
-    assert state.task_progress == {"success": True, "joint_p": 0.9801}
-    with pytest.raises(EpisodeFinished) as info:
-        rc.move_to([1.0, -0.9, 0.9])
-    assert info.value.reason == "terminated"
-    assert rc.state().success  # read-only calls still work
+    assert not hasattr(state, "success") and not hasattr(state, "terminated")
+    assert not hasattr(state, "task_progress") and not state.vla_desync
+    # Motion calls still run even after the backend predicate would be true
+    assert rc.move_to([1.0, -0.9, 0.9]).reached
     assert rc.back_project_batch([[203, 60]]).valid_count == 1
     record = rc._ledger.records[1]
     assert record.tool == "rldx_skill" and record.env_steps == 208
-    assert record.summary["status"] == "success" and record.summary["chunks"] == 26
-    assert record.summary["success"] is True
+    assert record.summary["status"] == "cap" and record.summary["chunks"] == 26
+    assert "success" not in record.summary
 
 
 def test_the_vla_caps_when_the_base_is_far_and_arm_mode_clamps_the_base(rc, rc_backend):
     rc.navigate_to([1.432, 0.9], tol=0.3, max_steps=1000)  # more than 0.8 m from the handle
     skill = rc.rldx_arm()
     assert skill.status == "cap" and skill.chunks_used == 40 and skill.steps_applied == 320
-    assert skill.base_clip == 0.1 and not skill.terminated and not rc.done
+    assert skill.base_clip == 0.1 and not hasattr(skill, "terminated") and not hasattr(rc, "done")
     assert rc_backend.calls[-1][0] == "rldx_arm" and rc_backend.calls[-1][1]["base_clip"] == 0.1
     again = rc.rldx_arm(max_chunks=3, force_reset=True)
     assert again.chunks_used == 3 and again.max_chunks == 3
@@ -942,13 +936,13 @@ def test_state_capture_failure_is_an_infrastructure_error_not_a_step(rc, rc_back
     assert info.value.payload["state_capture_error"] == "disk full"
     assert len(rc_backend.steps) == steps_before and rc.state().step == 0
     assert [r for r in rc._ledger.records if r.tool == "move_to"][-1].ok is False
-    assert not rc.done
+    assert not hasattr(rc, "done")
 
 
 def test_a_reported_truncation_latches_like_success(rc, rc_backend):
     rc_backend.truncate_next = True
     result = rc.set_gripper(1.0)
-    assert isinstance(result, Gripper) and rc.state().truncated and not rc.state().terminated
+    assert isinstance(result, Gripper) and rc.state().truncated
     with pytest.raises(EpisodeFinished) as info:
         rc.set_gripper(-1.0)
     assert info.value.reason == "truncated"
@@ -1026,12 +1020,9 @@ def test_images_world_maps_depth_calibration_and_criteria_decode(rc):
     assert rc.world_map("navview").shape == (256, 256, 3)
     assert rc.depth("wrist").shape == (256, 256) and rc.depth().dtype == np.float32
     assert rc.camera_meta("wrist")["camera_name"] == "wrist" and rc.camera_meta()["width"] == 256
-    assert "_check_success" in rc.success_criteria()
-    record = rc._ledger.records[-1]
-    assert record.tool == "artifact" and record.kwargs == {
-        "name": "success_criteria.md",
-        "step": None,
-    }
+    assert not hasattr(rc, "success_criteria")
+    with pytest.raises(ToolError, match="agent_check_success"):
+        rc.artifact("success_criteria.md", step=None)
     with pytest.raises(ValueError):
         rc.image("rear")
     with pytest.raises(ValueError):
@@ -1070,8 +1061,8 @@ def test_ledger_records_every_call_with_env_steps(rc, rc_backend):
         "back_project_batch",
         "rldx_skill",
     ]
-    assert records[0].stateful is False and records[0].summary["task_progress"]["joint_p"] == 0.001
-    assert records[0].summary["success"] is False and records[0].summary["vla_desync"] is True
+    assert records[0].stateful is False and "task_progress" not in records[0].summary
+    assert "success" not in records[0].summary and records[0].summary["vla_desync"] is True
     assert "_image_cam_bytes" not in json.dumps(records[0].to_dict())
     assert records[1].stateful and records[1].env_steps == 23
     assert records[2].summary["valid_count"] == 1
@@ -1093,7 +1084,6 @@ def test_api_reference_lists_every_public_method_and_result_type():
         "depth",
         "floor_overlay",
         "camera_meta",
-        "success_criteria",
         "back_project_batch",
         "query_world_map",
         "rldx_skill",
@@ -1178,8 +1168,8 @@ def test_arm_toolkit_attaches_the_three_views(rc_backend, tmp_path):
     moved = kit.execute_tool("python", {"code": "robo.move_to([1.30, -0.60, 1.10])"})
     assert moved.result["moved"] is True and moved.result["env_steps"] == 23
     assert moved.result["images"] == ["agentview.png", "navview.png", "wrist.png"]
-    assert len(moved.images) == 3 and moved.result["state"]["success"] is False
-    assert moved.result["state"]["task_progress"] == {"success": False, "joint_p": 0.001}
+    assert len(moved.images) == 3 and "episode_done" not in moved.result
+    assert "success" not in moved.result["state"] and "task_progress" not in moved.result["state"]
     demand = ArmToolkit(
         RobocasaRobot(rc_backend),
         arm="cells",
@@ -1282,10 +1272,7 @@ def test_dump_card_writes_json_images_and_facts(rc_backend, tmp_path):
     assert facts["initial gripper (EEF) position [x, y, z]"] == "[1.453, -0.677, 1.306] m"
     assert facts["initial gripper orientation [x, y, z, w]"] == "[1.000, 0.000, 0.000, 0.000]"
     assert facts["initial gripper opening (|q0| + |q1|)"].startswith("0.041 ")
-    assert json.loads(facts["task_progress at step 0 (the success predicate's live values)"]) == {
-        "joint_p": 0.001,
-        "success": False,
-    }
+    assert not any("task_progress" in k for k in facts)
     text = card.render()
     assert "- robot: robocasa" in text and "- variant: target" in text
     assert "`robo.image('agentview')`" in text and "step 0 of your run" in text

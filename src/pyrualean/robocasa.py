@@ -72,17 +72,8 @@ class State:
         fingers stopped on something.
     base_pos: mobile-base position [x, y, z] in the world frame, metres.
     base_quat: base orientation [x, y, z, w]; ``base_yaw`` is its heading.
-    success: the benchmark's own success predicate (``_check_success``) has
-        fired.  This is the only definition of success; it equals
-        ``terminated`` and ``robo.done``.
-    task_progress: the live values the success predicate computes (its
-        counters, flags and sub-predicates, e.g. a joint fraction, a
-        ``success_time`` counter, ``is_open`` flags).  The keys are
-        task-specific: read them at step 0, then compare before and after an
-        action to see whether the action moved the criterion.  May be empty.
     vla_desync: a non-VLA primitive ran since the last VLA call, so the next
         ``rldx_skill`` / ``rldx_arm`` starts from a fresh frame history.
-    terminated: same as ``success``.
     truncated: RPent never reports a step budget for this robot (always
         False); the host's wall-clock and decision budgets end an episode.
     """
@@ -95,10 +86,7 @@ class State:
     gripper_opening: float
     base_pos: tuple[float, float, float]
     base_quat: tuple[float, float, float, float]
-    success: bool
-    task_progress: dict[str, Any]
     vla_desync: bool
-    terminated: bool
     truncated: bool
 
     @property
@@ -133,8 +121,6 @@ class Move:
     steps_used / max_steps: env steps consumed / allowed.
     gripper_q0: first finger joint after the move (RPent's gripper width
         proxy: about 0.02 half open, about 0.0 closed on nothing).
-    terminated: the benchmark's success predicate after the move
-        (same as ``robo.done``).
     """
 
     target_xyz: tuple[float, float, float]
@@ -144,7 +130,6 @@ class Move:
     steps_used: int
     max_steps: int
     gripper_q0: float
-    terminated: bool
 
 
 @dataclass(frozen=True)
@@ -158,7 +143,6 @@ class Pitch:
     target_pitch: float
     final_eef_pos: tuple[float, float, float]
     steps_used: int
-    terminated: bool
 
 
 @dataclass(frozen=True)
@@ -176,7 +160,6 @@ class Gripper:
     steps: int
     gripper_qpos: tuple[float, float]
     gripper_opening: float
-    terminated: bool
 
 
 @dataclass(frozen=True)
@@ -197,7 +180,6 @@ class Grasp:
     final_dist_m: float
     gripper_qpos: tuple[float, float]
     gripper_opening: float
-    terminated: bool
 
 
 @dataclass(frozen=True)
@@ -222,7 +204,6 @@ class Navigation:
     max_steps: int
     start_xy: tuple[float, float]
     base_pos: tuple[float, float, float]
-    terminated: bool
 
 
 @dataclass(frozen=True)
@@ -236,17 +217,16 @@ class BaseMove:
     base_moved: tuple[float, float, float]
     base_pos: tuple[float, float, float]
     steps: int
-    terminated: bool
 
 
 @dataclass(frozen=True)
 class Skill:
     """Outcome of ``rldx_skill`` / ``rldx_arm`` (a closed-loop RLDX-1 run).
 
-    status: why the run stopped: ``success`` (the benchmark predicate fired),
-        ``settled`` (arm and gripper stopped changing for ``settle_patience``
-        chunks) or ``cap`` (``max_chunks`` reached; the VLA was still acting:
-        call again to continue with its frame history intact).
+    status: why the run stopped: ``settled`` (arm and gripper stopped
+        changing for ``settle_patience`` chunks) or ``cap`` (``max_chunks``
+        reached; the VLA was still acting: call again to continue with its
+        frame history intact).
     chunks_used / steps_applied: action chunks and env steps executed.
     max_chunks: the chunk cap that applied (the evaluation protocol may pin
         it through the environment, overriding the argument).
@@ -263,7 +243,6 @@ class Skill:
         the gripper above its lowest point during the run; base_drift_m: how
         far the base moved; base_clip: the base-motion cap that applied.
     instruction: the task text the policy received (always ``robo.task``).
-    terminated: the benchmark's success predicate after the run.
     """
 
     status: str
@@ -280,7 +259,6 @@ class Skill:
     base_drift_m: float
     base_clip: float | None
     instruction: str
-    terminated: bool
 
 
 @dataclass(frozen=True)
@@ -464,16 +442,20 @@ class RobocasaRobot(RobotBase):
 
     The frozen RLDX-1 VLA (``rldx_skill``, ``rldx_arm``) always receives the
     benchmark's own task instruction (``robo.task``); there is no prompt to
-    write.  Success is the benchmark's own predicate (``state().success``,
-    ``robo.done``); ``state().task_progress`` shows the values that predicate
-    computes and ``success_criteria()`` its source.  Motion calls block until
-    the primitive finishes and return a typed result; nothing is queued.
+    write.  Live task verdicts and progress predicates are withheld during the
+    episode: the benchmark scores the final scene after the agent returns, so
+    judge completion from camera images, robot state and contact signals.
+    Motion calls block until the primitive finishes and return a typed
+    result; nothing is queued.
     """
 
     OPEN: float = -1.0
     CLOSE: float = 1.0
     HOLD: str = "hold"
     MAX_MOVE_M: float = MAX_MOVE_M
+    ABLATION: ClassVar[str | None] = "agent_check_success"
+    #: No live success flag during the episode (final scene scored post-hoc).
+    ABSENT_MEMBERS: ClassVar[frozenset[str]] = frozenset({"done"})
 
     #: Rendered as the result-type section of the API reference (not a constant).
     RESULT_TYPES: ClassVar[tuple[type, ...]] = (
@@ -528,16 +510,17 @@ class RobocasaRobot(RobotBase):
         (
             "\n\n    The frozen RLDX-1 VLA (``rldx_skill``, ``rldx_arm``) always receives the\n"
             "    benchmark's own task instruction (``robo.task``); there is no prompt to\n"
-            "    write.  Success is the benchmark's own predicate",
-            "\n\n    Success is the benchmark's own predicate",
+            "    write.  Live task verdicts",
+            "\n\n    Live task verdicts",
         ),
         (
             "    It is authoritative and the VLA acts on exactly this text.",
             "    It is authoritative.",
         ),
         (
-            "        success flag, ``task_progress`` and ``vla_desync``.",
-            "        success flag and ``task_progress``.",
+            "        State with the gripper pose, finger positions, base pose and\n"
+            "        ``vla_desync``.",
+            "        State with the gripper pose, finger positions and base pose.",
         ),
         (
             "    A fallback for simple, well-localised objects; prefer ``rldx_arm``\n"
@@ -588,8 +571,22 @@ class RobocasaRobot(RobotBase):
 
     @property
     def done(self) -> bool:
-        """True once the benchmark's success predicate (``state().success``) has fired (sticky)."""
-        return super().done
+        """Absent (not in the API reference): live task success is withheld."""
+        raise AttributeError(
+            "RoboCasa reports no live task success in agent_check_success mode; "
+            "judge progress from camera images and robot state"
+        )
+
+    def _reported_success(self) -> bool:
+        return False
+
+    def _absorb(self, envelope: dict[str, Any] | None) -> None:
+        if envelope is None:
+            return
+        state = self._state_from_envelope(envelope)
+        self._last_state = state
+        if envelope.get("truncated") or getattr(state, "truncated", False):
+            self._truncated = True
 
     def state(self, step: int = -1) -> State:
         """Read the recorded state of the robot and of the episode.
@@ -598,8 +595,8 @@ class RobocasaRobot(RobotBase):
             step: recorded step to read; ``-1`` is the latest, ``0`` the
                 initial scene.  A new step is recorded after every motion call.
         Returns:
-            State with the gripper pose, finger positions, base pose, the
-            success flag, ``task_progress`` and ``vla_desync``.
+            State with the gripper pose, finger positions, base pose and
+            ``vla_desync``.
         """
         return super().state(step)
 
@@ -688,16 +685,6 @@ class RobocasaRobot(RobotBase):
             )
         return json.loads(self.artifact(self.CAMERA_META_ARTIFACTS[camera], step=step))
 
-    def success_criteria(self) -> str:
-        """Return the source code of this task's success predicate (``_check_success``).
-
-        It names the objects and fixtures that matter and the thresholds
-        (e.g. a drawer joint fraction of 0.95, a ``success_time`` counter)
-        that ``state().task_progress`` reports live.  It contains no object
-        coordinates.
-        """
-        return self._session_artifact("success_criteria.md").decode("utf-8", errors="replace")
-
     def show(self, camera: str = "agentview") -> None:
         """Attach the current image of ``camera`` to the feedback of this turn.
 
@@ -716,6 +703,13 @@ class RobocasaRobot(RobotBase):
         ``<camera>_depth.npz`` and ``<camera>_metadata.json`` (agentview and
         wrist only).
         """
+        if name == "success_criteria.md" or name.split("/")[-1] == "success_criteria.md":
+            message = (
+                "success_criteria.md is not available in this run (agent_check_success ablation)"
+            )
+            record = self._ledger.open("artifact", {"name": name, "step": step}, stateful=False)
+            record.error = f"ToolError: {message}"
+            raise ToolError("artifact", message)
         return super().artifact(name, step=step)
 
     # -- perception -------------------------------------------------------
@@ -859,10 +853,10 @@ class RobocasaRobot(RobotBase):
 
         The policy always receives the benchmark's own instruction
         (``robo.task``) and the three current camera images, executes
-        ``n_action_steps`` env steps per chunk and stops when the task
-        succeeds, when it settles or at ``max_chunks``.  It is the tool for
-        grasps, re-grasps, pulling / pushing fixtures, pressing controls and
-        other contact-rich motion, and it may reposition the base by itself.
+        ``n_action_steps`` env steps per chunk and stops when it settles or at
+        ``max_chunks``.  It is the tool for grasps, re-grasps, pulling /
+        pushing fixtures, pressing controls and other contact-rich motion, and
+        it may reposition the base by itself.
 
         Args:
             base_clip: cap on the base velocity commands (None = full base
@@ -877,10 +871,10 @@ class RobocasaRobot(RobotBase):
             n_action_steps: env steps executed per predicted chunk.
             settle_patience: chunks without arm / gripper motion after which
                 the run stops as ``settled``; leave the default (999 disables
-                it: the VLA is expected to run until success or the cap).
+                it).
             settle_eps: motion threshold of that test, metres.
         Returns:
-            Skill; check ``status``, the grasp signals and ``robo.done``.
+            Skill; check ``status``, the grasp signals and the camera images.
             ``cap`` means the VLA was still acting: call again (its frame
             history continues) rather than staging by hand.
         """
@@ -1015,7 +1009,6 @@ class RobocasaRobot(RobotBase):
                 target_pitch=pitch,
                 final_eef_pos=_tuple3(p.get("eef")) or self._latest_state().eef_pos,
                 steps_used=int(n),
-                terminated=self._latest_state().success,
             ),
         )
 
@@ -1038,8 +1031,7 @@ class RobocasaRobot(RobotBase):
         """Open the gripper in place for ``steps`` env steps (``set_gripper(-1, steps)``).
 
         Release only when the object is supported at its destination, then
-        retreat upwards and check that it stayed put.  ``terminated``
-        reports whether letting go satisfied the task.
+        retreat upwards and check visually that it stayed put.
         """
         if int(steps) < 1:
             raise ValueError("steps must be at least 1")
@@ -1159,7 +1151,6 @@ class RobocasaRobot(RobotBase):
                 base_moved=_tuple3(p.get("base_moved")) or (0.0, 0.0, 0.0),
                 base_pos=_tuple3(p.get("base_pos")) or self._latest_state().base_pos,
                 steps=int(steps),
-                terminated=self._latest_state().success,
             ),
         )
 
@@ -1238,8 +1229,10 @@ class RobocasaRobot(RobotBase):
     def _skill(self, p: dict[str, Any], kwargs: dict[str, Any]) -> Skill:
         state = self._latest_state()
         clip = p.get("base_clip", kwargs.get("base_clip"))
+        raw_status = str(p.get("status", ""))
+        status = "cap" if raw_status == "success" else raw_status
         return Skill(
-            status=str(p.get("status", "")),
+            status=status,
             chunks_used=int(p.get("chunks", 0)),
             steps_applied=int(p.get("steps_applied", 0)),
             max_chunks=int(p.get("effective_max_chunks", kwargs["max_chunks"])),
@@ -1253,7 +1246,6 @@ class RobocasaRobot(RobotBase):
             base_drift_m=float(p.get("base_drift", 0.0)),
             base_clip=(float(clip) if clip is not None else None),
             instruction=str(p.get("effective_prompt") or state.task),
-            terminated=state.success,
         )
 
     def _move(self, target: tuple[float, ...], kwargs: dict[str, Any], p: dict[str, Any]) -> Move:
@@ -1268,7 +1260,6 @@ class RobocasaRobot(RobotBase):
             steps_used=int(p.get("steps", 0)),
             max_steps=int(kwargs["max_steps"]),
             gripper_q0=float(p.get("gripper_qpos", state.gripper_qpos[0])),
-            terminated=state.success,
         )
 
     def _gripper(self, command: float, steps: int, p: dict[str, Any]) -> Gripper:
@@ -1279,7 +1270,6 @@ class RobocasaRobot(RobotBase):
             steps=int(steps),
             gripper_qpos=(qpos[0], qpos[1]),
             gripper_opening=abs(qpos[0]) + abs(qpos[1]),
-            terminated=state.success,
         )
 
     def _grasp(self, p: dict[str, Any]) -> Grasp:
@@ -1293,7 +1283,6 @@ class RobocasaRobot(RobotBase):
             final_dist_m=float(p.get("final_dist", 0.0 if ok else math.inf)),
             gripper_qpos=(qpos[0], qpos[1]),
             gripper_opening=abs(qpos[0]) + abs(qpos[1]),
-            terminated=state.success,
         )
 
     def _navigation(
@@ -1311,7 +1300,6 @@ class RobocasaRobot(RobotBase):
             max_steps=int(kwargs["max_steps"]),
             start_xy=(start[0], start[1]),
             base_pos=_tuple3(p.get("base_pos")) or state.base_pos,
-            terminated=state.success,
         )
 
     def _state_from_envelope(self, envelope: dict[str, Any]) -> State:
@@ -1321,8 +1309,6 @@ class RobocasaRobot(RobotBase):
         qpos = _tuple_n(raw.get("robot0_gripper_qpos"), 2) or (0.0, 0.0)
         base_pos = _tuple3(raw.get("robot0_base_pos")) or (0.0, 0.0, 0.0)
         base_quat = _tuple_n(raw.get("robot0_base_quat"), 4) or (0.0, 0.0, 0.0, 1.0)
-        success = bool(envelope.get("success")) or bool(envelope.get("robocasa_terminated"))
-        progress = envelope.get("task_progress")
         return State(
             step=int(envelope.get("step", -1)),
             task=str(envelope.get("task_language") or ""),
@@ -1332,10 +1318,7 @@ class RobocasaRobot(RobotBase):
             gripper_opening=abs(qpos[0]) + abs(qpos[1]),
             base_pos=base_pos,
             base_quat=base_quat,  # type: ignore[arg-type]
-            success=success,
-            task_progress=dict(progress) if isinstance(progress, dict) else {},
             vla_desync=bool(envelope.get("vla_desync")),
-            terminated=bool(envelope.get("terminated")) or success,
             truncated=bool(envelope.get("truncated")),
         )
 
@@ -1349,19 +1332,20 @@ class RobocasaRobot(RobotBase):
             "gripper_opening": round(state.gripper_opening, 4),
             "base_xy": [round(v, 4) for v in state.base_pos[:2]],
             "base_yaw": round(state.base_yaw, 3),
-            "success": state.success,
-            "task_progress": state.task_progress,
             **({} if self._hidden else {"vla_desync": state.vla_desync}),
         }
 
     def _summary(self, tool: str, payload: dict[str, Any]) -> dict[str, Any]:
         out = super()._summary(tool, payload)
+        out.pop("terminated", None)
+        out.pop("success", None)
+        out.pop("task_progress", None)
+        if out.get("status") == "success":
+            out["status"] = "cap"
         if tool == "view_env_state":
             state = payload.get("state") or {}
             out["eef_pos"] = state.get("robot0_eef_pos")
-            out["success"] = payload.get("success")
             out["vla_desync"] = payload.get("vla_desync")
-            out["task_progress"] = payload.get("task_progress")
         elif tool == "back_project_batch":
             summary = payload.get("summary") or {}
             out["valid_count"] = summary.get("valid_count")
@@ -1373,8 +1357,6 @@ class RobocasaRobot(RobotBase):
             clusters = payload.get("clusters") or []
             if clusters:
                 out["center_xyz"] = clusters[0].get("center_xyz")
-        elif tool in self.STATEFUL_TOOLS and isinstance(self._last_state, State):
-            out["success"] = self._last_state.success
         return out
 
 

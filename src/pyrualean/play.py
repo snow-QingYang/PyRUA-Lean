@@ -571,6 +571,11 @@ def play_episode(
             "python": sys.executable,
             "cuda_device": cell.cuda_device,
             "primitive_set": primitives,
+            **(
+                {"ablation": adapter.robot_cls.ABLATION}
+                if getattr(adapter.robot_cls, "ABLATION", None)
+                else {}
+            ),
         },
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "notes": [],
@@ -803,17 +808,20 @@ def play_episode(
             )
         _conclude(backend)
         result["environment_success"] = bool(backend.solved())
+        agent_check_only = getattr(adapter.robot_cls, "ABLATION", None) == "agent_check_success"
+        if agent_check_only:
+            result["success_source"] = "env.check_success_after_planner"
         if (
             status == "completed"
             and arm_toolkit.turn_budget_exhausted
-            and not result["environment_success"]
+            and (agent_check_only or not result["environment_success"])
         ):
             result["status"] = "call_budget"
             result["reason"] = f"call budget exhausted ({max_turns})"
         elif (
             status == "completed"
             and result["generation"].get("max_turns_hit")
-            and not result["environment_success"]
+            and (agent_check_only or not result["environment_success"])
         ):
             # Claude Code's own turn ceiling (decision budget + allowance,
             # every model request counts) ended the run before finish.
@@ -823,7 +831,7 @@ def play_episode(
             result["status"] == "completed"
             and result["generation"].get("errors")
             and arm_toolkit.finish is None
-            and not result["environment_success"]
+            and (agent_check_only or not result["environment_success"])
         ):
             # The provider dropped the session (overload, 429, transport) and
             # the agent never got to finish: an infrastructure failure, to be
@@ -898,7 +906,9 @@ def build_parser(
 
     host = get_adapter(robot).host_module()
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
-    parser.add_argument("--robot", default="libero", help="libero | robocasa | robotwin | robodojo | robocoliseum")
+    parser.add_argument(
+        "--robot", default="libero", help="libero | robocasa | robotwin | robodojo | robocoliseum"
+    )
     parser.add_argument("--arm", choices=ARMS, required=True)
     host.add_cell_args(parser)
     host.add_boot_args(parser)

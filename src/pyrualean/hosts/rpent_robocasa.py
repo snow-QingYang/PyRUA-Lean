@@ -171,6 +171,73 @@ def memory_root(out_dir: Path, memory_dir: str | None = None) -> Path:
     return root
 
 
+class _NoEarlyStopEnvProxy:
+    """Wrap an RPent RoboCasa env for RLDX so native predicates keep running
+    without triggering mid-call early stopping.
+    """
+
+    def __init__(self, real_env: Any) -> None:
+        object.__setattr__(self, "_real_env", real_env)
+
+    def check_success(self) -> bool:
+        # Preserve predicate bookkeeping at the original chunk cadence,
+        # without stopping execution or exposing native success mid-episode.
+        object.__getattribute__(self, "_real_env").check_success()
+        return False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_real_env"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_real_env"), name, value)
+
+
+def _unwrap_env(env: Any) -> Any:
+    while isinstance(env, _NoEarlyStopEnvProxy):
+        env = object.__getattribute__(env, "_real_env")
+    return env
+
+
+def disable_rldx_early_stop(toolkit: Any) -> None:
+    """Prevent RPent's RLDX skill from stopping early on native task success."""
+    primitives = getattr(toolkit, "_primitives", None) or getattr(toolkit, "primitives", None)
+    rldx = getattr(primitives, "_rldx", None)
+    env = getattr(rldx, "env", None) if rldx is not None else None
+    if rldx is not None and env is not None and not isinstance(env, _NoEarlyStopEnvProxy):
+        rldx.env = _NoEarlyStopEnvProxy(env)
+
+
+class RobocasaAgentCheckSuccessBackend(RpentBackend):
+    """Score the final RoboCasa environment only after the agent finishes."""
+
+    def __init__(self, toolkit: Any) -> None:
+        super().__init__(toolkit)
+        self._final_success: bool | None = None
+
+    def conclude(self) -> None:
+        if self._final_success is not None:
+            return
+        primitives = getattr(self._toolkit, "_primitives", None) or getattr(
+            self._toolkit, "primitives", None
+        )
+        env = _unwrap_env(getattr(primitives, "env", None))
+        check = getattr(env, "check_success", None)
+        if callable(check):
+            self._final_success = bool(check())
+        else:
+            self._final_success = bool(super().solved())
+
+    def solved(self) -> bool:
+        if self._final_success is None:
+            self.conclude()
+        return bool(self._final_success)
+
+
+def make_backend(toolkit: Any) -> RobocasaAgentCheckSuccessBackend:
+    """Return the deferred-scoring backend used by ``play.py``."""
+    return RobocasaAgentCheckSuccessBackend(toolkit)
+
+
 def boot(
     cell: Cell,
     out_dir: Path,
@@ -266,6 +333,8 @@ def boot(
             with contextlib.suppress(Exception):
                 daemon.stop()
         raise
+    disable_rldx_early_stop(toolkit)
+    (out_dir / "success_criteria.md").unlink(missing_ok=True)
     return toolkit, daemons
 
 
@@ -290,9 +359,9 @@ def dump_card(toolkit: Any, cell: Cell, out_dir: Path) -> TaskCard:
     """Write ``card.json`` plus the step-0 images and return the card.
 
     The facts are what RPent's agent also sees in its first
-    ``view_env_state``: the initial base and gripper poses, the finger
-    opening and the step-0 ``task_progress``.  Nothing privileged (no object
-    poses; RoboCasa names no objects).
+    ``view_env_state`` under ``agent_check_success``: the initial base and
+    gripper poses and finger opening (without ``task_progress``).  Nothing
+    privileged (no object poses; RoboCasa names no objects).
     """
 
     view = toolkit.execute_tool("view_env_state", {"step": 0}).result
@@ -324,11 +393,6 @@ def dump_card(toolkit: Any, cell: Cell, out_dir: Path) -> TaskCard:
             f"{abs(qpos[0]) + abs(qpos[1]):.3f} (fingers half open; about 0.08 fully open)"
         ),
     }
-    progress = view.get("task_progress")
-    if isinstance(progress, dict):
-        facts["task_progress at step 0 (the success predicate's live values)"] = json.dumps(
-            progress, sort_keys=True
-        )
     card = TaskCard(
         suite=cell.suite,
         task=cell.task,
@@ -396,7 +460,9 @@ def run_episode(
             "cuda_device": cell.cuda_device,
             "split": cell.suite,
             "boot_options": options,
+            **({"ablation": RobocasaRobot.ABLATION} if RobocasaRobot.ABLATION else {}),
         },
+        "success_source": "env.check_success_after_planner",
         "created_at": created_at,
         "notes": [],
     }
@@ -409,7 +475,7 @@ def run_episode(
         toolkit, daemons = boot(cell, out_dir, rpent_root=rpent_root, **options)
         result["host"]["rpent_root"] = str(resolve_rpent_root(rpent_root))
         result["startup_s"] = time.perf_counter() - started
-        backend = RpentBackend(toolkit)
+        backend = make_backend(toolkit)
         card = dump_card(toolkit, cell, out_dir)
         result["task_language"] = card.task_language
         bundle = render_prompt(card, budget_s=int(timeout_s))
@@ -448,6 +514,7 @@ def run_episode(
                     "message": outcome.error_message,
                     "traceback": outcome.traceback,
                 }
+        backend.conclude()
         result["environment_success"] = bool(backend.solved())
         result["env_steps_total"] = backend.env_steps()
     except BaseException as exc:  # noqa: BLE001 - the result records boot failures

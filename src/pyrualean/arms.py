@@ -201,13 +201,17 @@ class ArmToolkit:
     # -- toolkit contract ---------------------------------------------------
 
     def get_tools_spec(self) -> list[dict[str, Any]]:
+        finish_desc = (
+            "End the episode. Call it once the task predicate has fired "
+            "(a tool result showed terminated=true) or when you cannot make "
+            "progress, then stop."
+            if self._live_success()
+            else "End the episode. Call it when the scene shows the task is "
+            "complete or when you cannot make progress, then stop."
+        )
         finish = {
             "name": "finish",
-            "description": (
-                "End the episode. Call it once the task predicate has fired "
-                "(a tool result showed terminated=true) or when you cannot make "
-                "progress, then stop."
-            ),
+            "description": finish_desc,
             "input_schema": {
                 "type": "object",
                 "properties": {

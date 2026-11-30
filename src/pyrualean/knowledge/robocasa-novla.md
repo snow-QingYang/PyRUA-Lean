@@ -20,10 +20,9 @@
   world points taken before the base moved.
 - Never hard-code world coordinates: layouts, fixtures and object placements
   change with the seed.  Localise everything from the latest world maps.
-- The task instruction (`robo.task`) is authoritative.  Success is the
-  environment's own predicate (`state().success`, `robo.done`);
-  `state().task_progress` shows the live values that predicate computes and
-  `success_criteria()` its source.
+- The task instruction (`robo.task`) is authoritative.  No live task verdict
+  or progress counters are reported during the episode: judge completion from
+  camera images and robot proprioception, then call `finish`.
 
 ## Gripper
 - `+1` (`robo.CLOSE`) drives the fingers shut and keeps squeezing; `-1`
@@ -84,10 +83,10 @@
   every command; in a program that is a loop inside one cell.  Do guarded
   approaches as a loop of small `move_delta` / `move_to` steps (5-10 mm in z
   near a surface, a rim or a handle) and after each one test the result and
-  the state in code (`reached`, `final_eef_pos`, `gripper_opening`,
-  `task_progress`, `robo.done`) and stop the loop on any of them; look at an
-  image only when a contact or a scene change must be interpreted (the hold
-  became uncertain, the object moved unexpectedly).
+  the state in code (`reached`, `final_eef_pos`, `gripper_opening`) and stop
+  the loop on any of them; look at an image when a contact or a scene change
+  must be interpreted (the hold became uncertain, the object moved
+  unexpectedly).
 
 ## Perception
 - Three 256x256 cameras, all on the robot.  `agentview` (shoulder) is the
@@ -112,12 +111,9 @@
   step, and re-localise after any base motion or contact.
 
 ## Observable gates (what "done with this phase" means)
-- Only `state().success` (`robo.done`) proves task success; stop acting as
-  soon as it fires.  Primitive success is not task success.
-- `task_progress` is the intermediate feedback: read it at step 0 and after
-  every action; a joint fraction, a counter or a sub-predicate flag moving in
-  the requested direction shows the action worked, an unchanged one shows it
-  did not.
+- Primitive return values (`Move.reached`, `Navigation.reached`) do not prove
+  task completion: inspect the camera images and robot state to confirm the
+  task instruction is satisfied before calling `finish(status="success", ...)`.
 - Grasp: `grasp_contact` / `held_apart` and the object moving with the
   gripper (compare the wrist image and world samples before and after a
   small lift).
@@ -126,10 +122,10 @@
 - Placement: the object rests on the destination before `release`, then
   stays put while the arm retreats.  Rim or nearby placement is incomplete.
 - Articulation (drawer, door, lid, dishwasher rack, mixer head): the part
-  moves in the requested direction while contact is kept, and the joint
-  value in `task_progress` crosses the threshold in `success_criteria()`.
-- Appliance controls (stove, microwave, kettle, faucet): the corresponding
-  flag in `task_progress` flips after one guarded contact; distinguish the
+  moves in the requested direction while contact is kept, and the images
+  confirm it reached the requested position or opening.
+- Appliance controls (stove, microwave, kettle, faucet): check visual state
+  in `agentview` / `wrist` after one guarded contact; distinguish the
   control from printed markings.
 
 ## Recovery and budget
@@ -141,7 +137,7 @@
 - Near success, repair only the remaining blocker; do not restart the task
   or disturb what is already correct.
 - Work in phases with in-code checks (`Move.reached`, `Navigation.reached`,
-  `gripper_opening`, world samples before and after, `task_progress`,
-  `robo.done`), and look at an image only when a decision depends on it.
+  `gripper_opening`, world samples before and after), and look at an image
+  whenever completion needs visual confirmation or a decision depends on it.
 - There is no reset: the episode is one shot.  Recover in place:
   re-observe, re-localise, drive or grasp again.

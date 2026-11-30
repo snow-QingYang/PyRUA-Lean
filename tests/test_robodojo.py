@@ -530,10 +530,13 @@ def test_absent_members_are_declared_by_robodojo_only():
     members = _public_members(RobodojoRobot)
     assert "done" not in members and "world_map" not in members
     assert {"task", "state", "image", "show", "artifact"} <= set(members)
-    for name in ("libero", "robocasa", "robotwin"):
+    for name in ("libero", "robotwin"):
         other = get_adapter(name).robot_cls
         assert other.ABSENT_MEMBERS == frozenset()
         assert {"done", "world_map"} <= set(_public_members(other))
+    robocasa_cls = get_adapter("robocasa").robot_cls
+    assert robocasa_cls.ABSENT_MEMBERS == frozenset({"done"})
+    assert "done" not in _public_members(robocasa_cls)
 
 
 def test_live_envelopes_carry_numpy_arrays(rd_backend):
@@ -932,7 +935,8 @@ def test_adapter_and_prompt_say_that_nothing_reports_success():
     assert adapter.host == "pyrualean.hosts.rpent_robodojo"
     assert adapter.guides_subdir == "" and adapter.guide_names == ()
     assert adapter.live_success is False
-    assert all(get_adapter(name).live_success for name in ("libero", "robocasa", "robotwin"))
+    assert get_adapter("robocasa").live_success is False
+    assert all(get_adapter(name).live_success for name in ("libero", "robotwin"))
     assert robot_words(adapter)["scoring"] == "final"
     assert robot_words(get_adapter("robotwin"))["scoring"] == "live"
     card = TaskCard(

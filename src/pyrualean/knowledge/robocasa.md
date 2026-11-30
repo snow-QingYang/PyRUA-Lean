@@ -20,10 +20,9 @@
   call); never reuse pixels or world points taken before the base moved.
 - Never hard-code world coordinates: layouts, fixtures and object placements
   change with the seed.  Localise everything from the latest world maps.
-- The task instruction (`robo.task`) is authoritative.  Success is the
-  environment's own predicate (`state().success`, `robo.done`);
-  `state().task_progress` shows the live values that predicate computes and
-  `success_criteria()` its source.
+- The task instruction (`robo.task`) is authoritative.  No live task verdict
+  or progress counters are reported during the episode: judge completion from
+  camera images, robot proprioception and grasp signals, then call `finish`.
 
 ## Gripper
 - `+1` (`robo.CLOSE`) drives the fingers shut and keeps squeezing; `-1`
@@ -86,18 +85,18 @@
   every command; in a program that is a loop inside one cell.  Do guarded
   approaches as a loop of small `move_delta` / `move_to` steps (5-10 mm in z
   near a surface, a rim or a handle) and after each one test the result and
-  the state in code (`reached`, `final_eef_pos`, `gripper_opening`,
-  `task_progress`, `robo.done`) and stop the loop on any of them; look at an
-  image only when a contact or a scene change must be interpreted (the hold
-  became uncertain, the object moved unexpectedly).  Prefer the VLA when the
-  terminal motion needs contact feedback.
+  the state in code (`reached`, `final_eef_pos`, `gripper_opening`) and stop
+  the loop on any of them; look at an image when a contact or a scene change
+  must be interpreted (the hold became uncertain, the object moved
+  unexpectedly).  Prefer the VLA when the terminal motion needs contact
+  feedback.
 
 ## The VLA
 - `rldx_skill()` (arm and base) and `rldx_arm()` (base clamped to
   `base_clip=0.1`) run the frozen RLDX-1 policy on the benchmark's own task
   instruction and the current camera images, 8 env steps per chunk, until
-  the task succeeds, the policy settles or `max_chunks` is reached.  There
-  is no prompt to write or tune: the runtime always uses `robo.task`.
+  the policy settles or `max_chunks` is reached.  There is no prompt to write
+  or tune: the runtime always uses `robo.task`.
 - Leave `max_chunks`, `n_action_steps` and `settle_patience` at their
   defaults; the evaluation protocol pins them (typically 40 chunks, 8 steps,
   settling disabled) and `Skill.max_chunks` reports what applied.
@@ -109,15 +108,14 @@
 - `Skill.status == "cap"` means the VLA was still acting: call it again with
   the same arguments (its history continues).  Re-stage by hand only after
   2-3 consecutive calls show neither contact (`grasp_contact`, `held_apart`)
-  nor a change in `task_progress`.  Several calls can run from one cell:
-  loop, check `robo.done`, `task_progress` and the grasp signals after each,
-  and end the cell to look at the images only when those do not tell you why
-  a call was unproductive.
+  nor visible scene progress in the images.  Several calls can run from one
+  cell: loop, check the grasp signals after each, and inspect the images to
+  verify scene progress or diagnose an unproductive call.
 - Judge a grasp from the result: `grasp_contact` (fingerpads on a task
   object) is the gold standard, `held_apart` covers fixture handles the
   contact check cannot see, `grasped` says whether it still holds at the
-  end, `peak_lift_m` whether it lifted.  A completed run is not a solved
-  task: `status == "success"` / `robo.done` is.
+  end, `peak_lift_m` whether it lifted.  Verify completion visually from the
+  images before calling `finish`.
 - Division of labour: the VLA grasps, re-grasps, pulls and pushes fixtures,
   presses controls and does other contact-rich motion; the program scripts
   the rest after a verified state - free-space carrying with `gripper`
@@ -148,13 +146,10 @@
   step, and re-localise after any base motion, contact or VLA run.
 
 ## Observable gates (what "done with this phase" means)
-- Only `state().success` (`robo.done`, `Skill.terminated`) proves task
-  success; stop acting as soon as it fires.  Primitive success is not task
-  success.
-- `task_progress` is the intermediate feedback: read it at step 0 and after
-  every action; a joint fraction, a counter or a sub-predicate flag moving in
-  the requested direction shows the action worked, an unchanged one shows it
-  did not.
+- Primitive return values (`Move.reached`, `Navigation.reached`,
+  `Skill.status == "settled"`) do not prove task completion: inspect the
+  camera images and robot state to confirm the task instruction is
+  satisfied before calling `finish(status="success", ...)`.
 - Grasp: `grasp_contact` / `held_apart` and the object moving with the
   gripper (compare the wrist image and world samples before and after a
   small lift).
@@ -163,10 +158,10 @@
 - Placement: the object rests on the destination before `release`, then
   stays put while the arm retreats.  Rim or nearby placement is incomplete.
 - Articulation (drawer, door, lid, dishwasher rack, mixer head): the part
-  moves in the requested direction while contact is kept, and the joint
-  value in `task_progress` crosses the threshold in `success_criteria()`.
-- Appliance controls (stove, microwave, kettle, faucet): the corresponding
-  flag in `task_progress` flips after one guarded contact; distinguish the
+  moves in the requested direction while contact is kept, and the images
+  confirm it reached the requested position or opening.
+- Appliance controls (stove, microwave, kettle, faucet): check visual state
+  in `agentview` / `wrist` after one guarded contact; distinguish the
   control from printed markings.
 
 ## Recovery and budget
@@ -175,12 +170,12 @@
   a better standoff), stuck base (back off, new approach direction),
   premature release, unstable placement.  Change one meaningful variable and
   verify; do not repeat the same primitive target or the same VLA staging
-  twice.  Repeated VLA calls are allowed when contact and `task_progress`
+  twice.  Repeated VLA calls are allowed when contact and observed motion
   support them.
 - Near success, repair only the remaining blocker; do not restart the task
   or disturb what is already correct.
 - Work in phases with in-code checks (`Move.reached`, `Navigation.reached`,
-  `gripper_opening`, world samples before and after, `task_progress`,
-  `robo.done`), and look at an image only when a decision depends on it.
+  `gripper_opening`, world samples before and after), and look at an image
+  whenever completion needs visual confirmation or a decision depends on it.
 - There is no reset: the episode is one shot.  Recover in place:
   re-observe, re-localise, drive or grasp again.
