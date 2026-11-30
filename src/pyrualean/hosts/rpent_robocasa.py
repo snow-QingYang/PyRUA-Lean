@@ -266,6 +266,7 @@ def boot(
             with contextlib.suppress(Exception):
                 daemon.stop()
         raise
+    (out_dir / "success_criteria.md").unlink(missing_ok=True)
     return toolkit, daemons
 
 
@@ -290,9 +291,9 @@ def dump_card(toolkit: Any, cell: Cell, out_dir: Path) -> TaskCard:
     """Write ``card.json`` plus the step-0 images and return the card.
 
     The facts are what RPent's agent also sees in its first
-    ``view_env_state``: the initial base and gripper poses, the finger
-    opening and the step-0 ``task_progress``.  Nothing privileged (no object
-    poses; RoboCasa names no objects).
+    ``view_env_state`` under the ``no_task_progress`` ablation: the initial
+    base and gripper poses and finger opening (without ``task_progress``).
+    Nothing privileged (no object poses; RoboCasa names no objects).
     """
 
     view = toolkit.execute_tool("view_env_state", {"step": 0}).result
@@ -324,11 +325,6 @@ def dump_card(toolkit: Any, cell: Cell, out_dir: Path) -> TaskCard:
             f"{abs(qpos[0]) + abs(qpos[1]):.3f} (fingers half open; about 0.08 fully open)"
         ),
     }
-    progress = view.get("task_progress")
-    if isinstance(progress, dict):
-        facts["task_progress at step 0 (the success predicate's live values)"] = json.dumps(
-            progress, sort_keys=True
-        )
     card = TaskCard(
         suite=cell.suite,
         task=cell.task,
@@ -396,6 +392,7 @@ def run_episode(
             "cuda_device": cell.cuda_device,
             "split": cell.suite,
             "boot_options": options,
+            **({"ablation": RobocasaRobot.ABLATION} if RobocasaRobot.ABLATION else {}),
         },
         "created_at": created_at,
         "notes": [],

@@ -48,6 +48,8 @@ class RobotBase:
 
     #: RPent robot name (``rpent --robot <NAME>``) and the knowledge file stem.
     NAME: ClassVar[str] = ""
+    #: Optional ablation identifier recorded in host metadata when non-None.
+    ABLATION: ClassVar[str | None] = None
     #: Public methods that run a learned VLA policy.  Under the ``no-vla``
     #: primitive set they are left out of the API reference (with the result
     #: types only they return) and every call raises :data:`NO_VLA_MESSAGE`.

@@ -616,7 +616,7 @@ def test_state_reads_the_envelope(rc, rc_backend):
     assert state.gripper_qpos == (0.0206, -0.0205)
     assert state.gripper_opening == pytest.approx(0.0411)
     assert state.base_pos == (1.432, -0.916, 0.7) and state.base_yaw == pytest.approx(math.pi / 2)
-    assert state.task_progress == {"success": False, "joint_p": 0.001}
+    assert not hasattr(state, "task_progress")
     assert state.vla_desync is True and state.success is False
     assert not state.terminated and not state.truncated and not rc.done
 
@@ -633,7 +633,6 @@ def test_state_properties_on_the_recorded_smoke_pose():
         base_pos=(1.432, -0.916, 0.7),
         base_quat=(0.0, 0.0, 0.7071068, 0.7071067),
         success=False,
-        task_progress={},
         vla_desync=True,
         terminated=False,
         truncated=False,
@@ -667,7 +666,7 @@ def test_summary_dict_is_compact_and_json_friendly(rc):
     summary = rc._summary_dict()
     assert summary["step"] == 0 and summary["success"] is False
     assert summary["base_xy"] == [1.432, -0.916] and summary["base_yaw"] == pytest.approx(1.571)
-    assert summary["task_progress"] == {"success": False, "joint_p": 0.001}
+    assert "task_progress" not in summary
     assert set(summary) >= {"eef_pos", "eef_tilt", "gripper_opening", "vla_desync"}
     json.dumps(summary)
 
@@ -899,7 +898,7 @@ def test_the_vla_solves_the_task_and_success_ends_the_episode(rc, rc_backend):
     assert rc.done and rc_backend.solved()
     state = rc.state()
     assert state.success and state.terminated and not state.vla_desync
-    assert state.task_progress == {"success": True, "joint_p": 0.9801}
+    assert not hasattr(state, "task_progress")
     with pytest.raises(EpisodeFinished) as info:
         rc.move_to([1.0, -0.9, 0.9])
     assert info.value.reason == "terminated"
@@ -1026,12 +1025,9 @@ def test_images_world_maps_depth_calibration_and_criteria_decode(rc):
     assert rc.world_map("navview").shape == (256, 256, 3)
     assert rc.depth("wrist").shape == (256, 256) and rc.depth().dtype == np.float32
     assert rc.camera_meta("wrist")["camera_name"] == "wrist" and rc.camera_meta()["width"] == 256
-    assert "_check_success" in rc.success_criteria()
-    record = rc._ledger.records[-1]
-    assert record.tool == "artifact" and record.kwargs == {
-        "name": "success_criteria.md",
-        "step": None,
-    }
+    assert not hasattr(rc, "success_criteria")
+    with pytest.raises(ToolError, match="no_task_progress"):
+        rc.artifact("success_criteria.md", step=None)
     with pytest.raises(ValueError):
         rc.image("rear")
     with pytest.raises(ValueError):
@@ -1070,7 +1066,7 @@ def test_ledger_records_every_call_with_env_steps(rc, rc_backend):
         "back_project_batch",
         "rldx_skill",
     ]
-    assert records[0].stateful is False and records[0].summary["task_progress"]["joint_p"] == 0.001
+    assert records[0].stateful is False and "task_progress" not in records[0].summary
     assert records[0].summary["success"] is False and records[0].summary["vla_desync"] is True
     assert "_image_cam_bytes" not in json.dumps(records[0].to_dict())
     assert records[1].stateful and records[1].env_steps == 23
@@ -1093,7 +1089,6 @@ def test_api_reference_lists_every_public_method_and_result_type():
         "depth",
         "floor_overlay",
         "camera_meta",
-        "success_criteria",
         "back_project_batch",
         "query_world_map",
         "rldx_skill",
@@ -1179,7 +1174,7 @@ def test_arm_toolkit_attaches_the_three_views(rc_backend, tmp_path):
     assert moved.result["moved"] is True and moved.result["env_steps"] == 23
     assert moved.result["images"] == ["agentview.png", "navview.png", "wrist.png"]
     assert len(moved.images) == 3 and moved.result["state"]["success"] is False
-    assert moved.result["state"]["task_progress"] == {"success": False, "joint_p": 0.001}
+    assert "task_progress" not in moved.result["state"]
     demand = ArmToolkit(
         RobocasaRobot(rc_backend),
         arm="cells",
@@ -1282,10 +1277,7 @@ def test_dump_card_writes_json_images_and_facts(rc_backend, tmp_path):
     assert facts["initial gripper (EEF) position [x, y, z]"] == "[1.453, -0.677, 1.306] m"
     assert facts["initial gripper orientation [x, y, z, w]"] == "[1.000, 0.000, 0.000, 0.000]"
     assert facts["initial gripper opening (|q0| + |q1|)"].startswith("0.041 ")
-    assert json.loads(facts["task_progress at step 0 (the success predicate's live values)"]) == {
-        "joint_p": 0.001,
-        "success": False,
-    }
+    assert not any("task_progress" in k for k in facts)
     text = card.render()
     assert "- robot: robocasa" in text and "- variant: target" in text
     assert "`robo.image('agentview')`" in text and "step 0 of your run" in text

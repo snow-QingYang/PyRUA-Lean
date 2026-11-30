@@ -75,11 +75,6 @@ class State:
     success: the benchmark's own success predicate (``_check_success``) has
         fired.  This is the only definition of success; it equals
         ``terminated`` and ``robo.done``.
-    task_progress: the live values the success predicate computes (its
-        counters, flags and sub-predicates, e.g. a joint fraction, a
-        ``success_time`` counter, ``is_open`` flags).  The keys are
-        task-specific: read them at step 0, then compare before and after an
-        action to see whether the action moved the criterion.  May be empty.
     vla_desync: a non-VLA primitive ran since the last VLA call, so the next
         ``rldx_skill`` / ``rldx_arm`` starts from a fresh frame history.
     terminated: same as ``success``.
@@ -96,7 +91,6 @@ class State:
     base_pos: tuple[float, float, float]
     base_quat: tuple[float, float, float, float]
     success: bool
-    task_progress: dict[str, Any]
     vla_desync: bool
     terminated: bool
     truncated: bool
@@ -465,9 +459,8 @@ class RobocasaRobot(RobotBase):
     The frozen RLDX-1 VLA (``rldx_skill``, ``rldx_arm``) always receives the
     benchmark's own task instruction (``robo.task``); there is no prompt to
     write.  Success is the benchmark's own predicate (``state().success``,
-    ``robo.done``); ``state().task_progress`` shows the values that predicate
-    computes and ``success_criteria()`` its source.  Motion calls block until
-    the primitive finishes and return a typed result; nothing is queued.
+    ``robo.done``).  Motion calls block until the primitive finishes and return
+    a typed result; nothing is queued.
     """
 
     OPEN: float = -1.0
@@ -491,6 +484,7 @@ class RobocasaRobot(RobotBase):
         Cluster,
     )
     NAME: ClassVar[str] = "robocasa"
+    ABLATION: ClassVar[str | None] = "no_task_progress"
     CAMERAS: ClassVar[tuple[str, ...]] = ("agentview", "navview", "wrist")
     #: RPent records one 256x256 resolution ("low") per camera; the optional
     #: hi-res agentview needs RPent's ``--hi-res`` and is not booted here.
@@ -536,8 +530,8 @@ class RobocasaRobot(RobotBase):
             "    It is authoritative.",
         ),
         (
-            "        success flag, ``task_progress`` and ``vla_desync``.",
-            "        success flag and ``task_progress``.",
+            "        success flag and ``vla_desync``.",
+            "        success flag.",
         ),
         (
             "    A fallback for simple, well-localised objects; prefer ``rldx_arm``\n"
@@ -599,7 +593,7 @@ class RobocasaRobot(RobotBase):
                 initial scene.  A new step is recorded after every motion call.
         Returns:
             State with the gripper pose, finger positions, base pose, the
-            success flag, ``task_progress`` and ``vla_desync``.
+            success flag and ``vla_desync``.
         """
         return super().state(step)
 
@@ -688,16 +682,6 @@ class RobocasaRobot(RobotBase):
             )
         return json.loads(self.artifact(self.CAMERA_META_ARTIFACTS[camera], step=step))
 
-    def success_criteria(self) -> str:
-        """Return the source code of this task's success predicate (``_check_success``).
-
-        It names the objects and fixtures that matter and the thresholds
-        (e.g. a drawer joint fraction of 0.95, a ``success_time`` counter)
-        that ``state().task_progress`` reports live.  It contains no object
-        coordinates.
-        """
-        return self._session_artifact("success_criteria.md").decode("utf-8", errors="replace")
-
     def show(self, camera: str = "agentview") -> None:
         """Attach the current image of ``camera`` to the feedback of this turn.
 
@@ -716,6 +700,11 @@ class RobocasaRobot(RobotBase):
         ``<camera>_depth.npz`` and ``<camera>_metadata.json`` (agentview and
         wrist only).
         """
+        if name == "success_criteria.md" or name.split("/")[-1] == "success_criteria.md":
+            message = "success_criteria.md is not available in this run (no_task_progress ablation)"
+            record = self._ledger.open("artifact", {"name": name, "step": step}, stateful=False)
+            record.error = f"ToolError: {message}"
+            raise ToolError("artifact", message)
         return super().artifact(name, step=step)
 
     # -- perception -------------------------------------------------------
@@ -1322,7 +1311,6 @@ class RobocasaRobot(RobotBase):
         base_pos = _tuple3(raw.get("robot0_base_pos")) or (0.0, 0.0, 0.0)
         base_quat = _tuple_n(raw.get("robot0_base_quat"), 4) or (0.0, 0.0, 0.0, 1.0)
         success = bool(envelope.get("success")) or bool(envelope.get("robocasa_terminated"))
-        progress = envelope.get("task_progress")
         return State(
             step=int(envelope.get("step", -1)),
             task=str(envelope.get("task_language") or ""),
@@ -1333,7 +1321,6 @@ class RobocasaRobot(RobotBase):
             base_pos=base_pos,
             base_quat=base_quat,  # type: ignore[arg-type]
             success=success,
-            task_progress=dict(progress) if isinstance(progress, dict) else {},
             vla_desync=bool(envelope.get("vla_desync")),
             terminated=bool(envelope.get("terminated")) or success,
             truncated=bool(envelope.get("truncated")),
@@ -1350,7 +1337,6 @@ class RobocasaRobot(RobotBase):
             "base_xy": [round(v, 4) for v in state.base_pos[:2]],
             "base_yaw": round(state.base_yaw, 3),
             "success": state.success,
-            "task_progress": state.task_progress,
             **({} if self._hidden else {"vla_desync": state.vla_desync}),
         }
 
@@ -1361,7 +1347,6 @@ class RobocasaRobot(RobotBase):
             out["eef_pos"] = state.get("robot0_eef_pos")
             out["success"] = payload.get("success")
             out["vla_desync"] = payload.get("vla_desync")
-            out["task_progress"] = payload.get("task_progress")
         elif tool == "back_project_batch":
             summary = payload.get("summary") or {}
             out["valid_count"] = summary.get("valid_count")

@@ -21,9 +21,7 @@
 - Never hard-code world coordinates: layouts, fixtures and object placements
   change with the seed.  Localise everything from the latest world maps.
 - The task instruction (`robo.task`) is authoritative.  Success is the
-  environment's own predicate (`state().success`, `robo.done`);
-  `state().task_progress` shows the live values that predicate computes and
-  `success_criteria()` its source.
+  environment's own predicate (`state().success`, `robo.done`).
 
 ## Gripper
 - `+1` (`robo.CLOSE`) drives the fingers shut and keeps squeezing; `-1`
@@ -85,7 +83,7 @@
   approaches as a loop of small `move_delta` / `move_to` steps (5-10 mm in z
   near a surface, a rim or a handle) and after each one test the result and
   the state in code (`reached`, `final_eef_pos`, `gripper_opening`,
-  `task_progress`, `robo.done`) and stop the loop on any of them; look at an
+  `robo.done`) and stop the loop on any of them; look at an
   image only when a contact or a scene change must be interpreted (the hold
   became uncertain, the object moved unexpectedly).
 
@@ -114,10 +112,6 @@
 ## Observable gates (what "done with this phase" means)
 - Only `state().success` (`robo.done`) proves task success; stop acting as
   soon as it fires.  Primitive success is not task success.
-- `task_progress` is the intermediate feedback: read it at step 0 and after
-  every action; a joint fraction, a counter or a sub-predicate flag moving in
-  the requested direction shows the action worked, an unchanged one shows it
-  did not.
 - Grasp: `grasp_contact` / `held_apart` and the object moving with the
   gripper (compare the wrist image and world samples before and after a
   small lift).
@@ -126,11 +120,11 @@
 - Placement: the object rests on the destination before `release`, then
   stays put while the arm retreats.  Rim or nearby placement is incomplete.
 - Articulation (drawer, door, lid, dishwasher rack, mixer head): the part
-  moves in the requested direction while contact is kept, and the joint
-  value in `task_progress` crosses the threshold in `success_criteria()`.
-- Appliance controls (stove, microwave, kettle, faucet): the corresponding
-  flag in `task_progress` flips after one guarded contact; distinguish the
-  control from printed markings.
+  moves in the requested direction while contact is kept, and the images and
+  `state()` / `robo.done` confirm it reached the target opening or position.
+- Appliance controls (stove, microwave, kettle, faucet): check visual state
+  in `agentview` / `wrist` and `robo.done` after one guarded contact;
+  distinguish the control from printed markings.
 
 ## Recovery and budget
 - After a failed phase name the first unmet gate and the blocker: wrong
@@ -141,7 +135,7 @@
 - Near success, repair only the remaining blocker; do not restart the task
   or disturb what is already correct.
 - Work in phases with in-code checks (`Move.reached`, `Navigation.reached`,
-  `gripper_opening`, world samples before and after, `task_progress`,
-  `robo.done`), and look at an image only when a decision depends on it.
+  `gripper_opening`, world samples before and after, `robo.done`), and look
+  at an image only when a decision depends on it.
 - There is no reset: the episode is one shot.  Recover in place:
   re-observe, re-localise, drive or grasp again.
